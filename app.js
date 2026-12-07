@@ -161,6 +161,115 @@
   };
   const utcNowIso = () => new Date().toISOString().slice(0, 19) + 'Z';
 
+  const LUNAR_TABLE = {
+    2025: { seollal: '2025-01-29', buddha: '2025-05-05', chuseok: '2025-10-06' },
+    2026: { seollal: '2026-02-17', buddha: '2026-05-24', chuseok: '2026-09-25' },
+    2027: { seollal: '2027-02-07', buddha: '2027-05-13', chuseok: '2027-09-15' },
+    2028: { seollal: '2028-01-27', buddha: '2028-05-02', chuseok: '2028-10-03' },
+    2029: { seollal: '2029-02-13', buddha: '2029-05-20', chuseok: '2029-09-22' },
+    2030: { seollal: '2030-02-03', buddha: '2030-05-09', chuseok: '2030-09-12' },
+    2031: { seollal: '2031-01-23', buddha: '2031-05-28', chuseok: '2031-10-01' },
+    2032: { seollal: '2032-02-11', buddha: '2032-05-16', chuseok: '2032-09-19' },
+  };
+  const EVENT_PREFIX_RE = /^(?:\[(?:학사|구글|대입|할일|공휴일)\]\s*)+/;
+  const HOLIDAY_SYNONYMS = {
+    '31절': '삼일절', 삼일절: '삼일절',
+    석가탄신일: '부처님오신날', 부처님오신날: '부처님오신날',
+    기독탄신일: '성탄절', 성탄절: '성탄절', 크리스마스: '성탄절', 크리스마스성탄절: '성탄절',
+    신정: '신정', 새해첫날: '신정', '1월1일': '신정',
+    노동절: '근로자의날', 근로자의날: '근로자의날',
+    어린이날: '어린이날', 현충일: '현충일', 광복절: '광복절', 개천절: '개천절', 한글날: '한글날', 제헌절: '제헌절',
+    설날: '설날', 설날연휴: '설날', 추석: '추석', 추석연휴: '추석',
+  };
+  function stripEventPrefix(title) {
+    return String(title || '').trim().replace(EVENT_PREFIX_RE, '').trim();
+  }
+  function normalizeEventKey(title) {
+    const norm = stripEventPrefix(title).replace(/[\s·.\-_()[\]!?:,'"]+/g, '').toLowerCase();
+    if (!norm) return '';
+    if (norm.includes('대체공휴일') || norm.includes('대체휴일')) return '대체공휴일';
+    if (norm.includes('임시공휴일')) return '임시공휴일';
+    return HOLIDAY_SYNONYMS[norm] || norm;
+  }
+  function getKrHolidaysMap(year) {
+    const raw = {};
+    const add = (d, name, sub = false, grp = '') => {
+      if (!d) return;
+      (raw[d] = raw[d] || []).push({ name, sub, grp });
+    };
+    add(`${year}-01-01`, '신정');
+    add(`${year}-03-01`, '삼일절', true);
+    add(`${year}-05-05`, '어린이날', true);
+    add(`${year}-06-06`, '현충일');
+    if (year >= 2026) add(`${year}-07-17`, '제헌절', true);
+    add(`${year}-08-15`, '광복절', true);
+    add(`${year}-10-03`, '개천절', true);
+    add(`${year}-10-09`, '한글날', true);
+    add(`${year}-12-25`, '성탄절', year >= 2023);
+    if (year === 2026) add('2026-06-03', '제9회 전국동시지방선거');
+    const l = LUNAR_TABLE[year] || {};
+    if (l.seollal) {
+      add(shiftDate(l.seollal, -1), '설날 연휴', true, 'seollal');
+      add(l.seollal, '설날', true, 'seollal');
+      add(shiftDate(l.seollal, 1), '설날 연휴', true, 'seollal');
+    }
+    if (l.buddha) add(l.buddha, '부처님오신날', true);
+    if (l.chuseok) {
+      add(shiftDate(l.chuseok, -1), '추석 연휴', true, 'chuseok');
+      add(l.chuseok, '추석', true, 'chuseok');
+      add(shiftDate(l.chuseok, 1), '추석 연휴', true, 'chuseok');
+    }
+    const out = {};
+    Object.keys(raw).forEach((d) => { out[d] = { date: d, name: raw[d].map((x) => x.name).join(' · ') }; });
+    const addSub = (base, name) => {
+      let cur = shiftDate(base, 1);
+      for (let i = 0; i < 14; i++) {
+        const dow = new Date(`${cur}T00:00:00`).getDay();
+        if (dow !== 0 && dow !== 6 && !out[cur]) { out[cur] = { date: cur, name }; return; }
+        cur = shiftDate(cur, 1);
+      }
+    };
+    const handled = new Set();
+    [['seollal', '설날'], ['chuseok', '추석']].forEach(([grp, lbl]) => {
+      const ds = Object.keys(raw).filter((d) => raw[d].some((e) => e.grp === grp)).sort();
+      if (ds.length && ds.some((d) => new Date(`${d}T00:00:00`).getDay() === 0 || raw[d].length > 1)) {
+        ds.forEach((d) => handled.add(d));
+        addSub(ds[ds.length - 1], `대체공휴일(${lbl})`);
+      }
+    });
+    Object.keys(raw).sort().forEach((d) => {
+      if (handled.has(d)) return;
+      const dow = new Date(`${d}T00:00:00`).getDay();
+      const elig = raw[d].filter((e) => e.sub && !e.grp);
+      if (elig.length && (dow === 0 || dow === 6 || raw[d].length > 1)) {
+        addSub(d, `대체공휴일(${elig.map((e) => e.name).join('·')})`);
+      }
+    });
+    return out;
+  }
+  function dedupScheduleItems(items = []) {
+    const best = new Map();
+    const order = [];
+    for (const item of items) {
+      const d = String(item?.date || '').slice(0, 10);
+      const rawTitle = String(item?.title || '').trim();
+      if (!d || !rawTitle) continue;
+      const key = `${d}|${normalizeEventKey(rawTitle) || rawTitle.toLowerCase()}`;
+      const prio = Number(item.prio ?? 1);
+      if (!best.has(key)) {
+        best.set(key, { ...item, _prio: prio });
+        order.push(key);
+      } else if (prio > best.get(key)._prio) {
+        best.set(key, { ...item, _prio: prio });
+      }
+    }
+    return order.map((k) => {
+      const o = { ...best.get(k) };
+      delete o._prio;
+      return o;
+    });
+  }
+
   let toastTimer = null;
   function showToast(msg, tone = 'info') {
     clearTimeout(toastTimer);
@@ -1103,14 +1212,33 @@
     const ttDay = nowDow >= 1 && nowDow <= 5 ? dowNames[nowDow] : '월';
     const ttDayLabel = nowDow >= 1 && nowDow <= 5 ? `오늘(${ttDay}요일)` : '다가오는 월요일';
 
-    const upcomingEvs = [];
-    for (const ev of S.calendarEvents || []) {
-      if (ev.date >= td) upcomingEvs.push({ date: ev.date, title: ev.title, tag: '구글' });
+    const yr = Number(td.slice(0, 4));
+    const hMap = { ...getKrHolidaysMap(yr), ...getKrHolidaysMap(yr + 1) };
+    const horizon = shiftDate(td, 90);
+    const rawUpcoming = [];
+    for (const h of Object.values(hMap)) {
+      if (h.date >= td && h.date <= horizon) {
+        rawUpcoming.push({ date: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4 });
+      }
     }
     for (const adm of S.admissions || []) {
-      if (adm[0] === '일정' && adm[1] >= td) upcomingEvs.push({ date: adm[1], title: adm[2], tag: adm[3] || '일정' });
+      if (adm[0] === '일정' && adm[1] >= td) {
+        rawUpcoming.push({ date: adm[1], title: stripEventPrefix(adm[2]), tag: adm[3] || '대입', bg: '#e0e7ff', fg: '#3730a3', prio: 3 });
+      }
     }
-    upcomingEvs.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    const todoTitleSet = new Set(pendingTodos.map((t) => `${t.dueDate || ''}|${normalizeEventKey(t.title)}`));
+    for (const ev of S.calendarEvents || []) {
+      if (!ev.date || ev.date < td) continue;
+      const rawT = String(ev.title || '');
+      const cleanT = stripEventPrefix(rawT);
+      if (!cleanT) continue;
+      if (rawT.startsWith('[할일]') && todoTitleSet.has(`${ev.date}|${normalizeEventKey(cleanT)}`)) continue;
+      const tag = rawT.startsWith('[학사]') ? '학사' : rawT.startsWith('[대입]') ? '대입' : rawT.startsWith('[할일]') ? '할일' : '구글';
+      const prio = tag === '구글' ? 1 : 2;
+      rawUpcoming.push({ date: ev.date, title: cleanT, tag, bg: tag === '구글' ? '#d1fae5' : '#e0e7ff', fg: tag === '구글' ? '#065f46' : '#3730a3', prio });
+    }
+    const upcomingEvs = dedupScheduleItems(rawUpcoming)
+      .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
     const attSnippet = todayRecs.length === 0
       ? '전원 정상 출석'
@@ -1252,7 +1380,7 @@
             <div class="m-student-item" style="padding:7px 10px;">
               <span style="font-size:11.5px;font-weight:700;color:#475569;white-space:nowrap;">${esc(formatDateDay(ev.date))}</span>
               <span style="flex:1;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0 6px;">${esc(ev.title)}</span>
-              <span class="m-pill" style="background:#e0e7ff;color:#3730a3;">${esc(ev.tag)}</span>
+              <span class="m-pill" style="background:${ev.bg || '#e0e7ff'};color:${ev.fg || '#3730a3'};">${esc(ev.tag)}</span>
             </div>`).join('')}
       </div>`;
   }
@@ -1476,6 +1604,13 @@
   function renderScheduleTab() {
     const days = ['월', '화', '수', '목', '금'];
     const periods = [1, 2, 3, 4, 5, 6, 7];
+    const uniqueCalEvs = dedupScheduleItems(
+      (S.calendarEvents || []).map((ev) => ({
+        ...ev,
+        title: stripEventPrefix(ev.title),
+        prio: String(ev.title || '').startsWith('[학사]') ? 2 : 1,
+      }))
+    );
 
     return `
       <div class="m-card">
@@ -1501,15 +1636,15 @@
       </div>
 
       <div class="m-card">
-        <strong style="font-size:14.5px;">📅 구글 캘린더 일정 (${S.calendarEvents.length}건)</strong>
+        <strong style="font-size:14.5px;">📅 구글 캘린더 일정 (${uniqueCalEvs.length}건)</strong>
         <div style="display:grid;grid-template-columns:130px 1fr auto;gap:6px;">
           <input type="date" id="cal-ev-date" class="m-input" style="padding:7px;" value="${esc(todayStr())}" />
           <input id="cal-ev-title" class="m-input" style="padding:7px;" placeholder="새 구글 일정 제목" />
           <button class="m-btn m-btn-primary m-btn-sm" id="cal-ev-add">추가</button>
         </div>
-        ${S.calendarEvents.length === 0
+        ${uniqueCalEvs.length === 0
           ? '<div class="m-empty">예정된 구글 캘린더 일정이 없습니다.</div>'
-          : S.calendarEvents.slice(0, 12).map((ev) => `
+          : uniqueCalEvs.slice(0, 12).map((ev) => `
             <div class="m-student-item">
               <div style="min-width:0;flex:1;">
                 <div style="font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.title)}</div>
