@@ -1,0 +1,10 @@
+{
+  "name": "스마트 교무실 모바일",
+  "short_name": "스마트교무실",
+  "description": "구글 시트 · 구글 캘린더 양방향 연동 모바일 출결 · 할일 · 상담 · 시간표 웹앱",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#0284c7",
+  "lang": "ko"
+}

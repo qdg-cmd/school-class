@@ -1,0 +1,2023 @@
+/* Smart Teacher Studio — Standalone Mobile Web App (GitHub Pages Ready, Zero Secrets) */
+(() => {
+  const STORAGE_KEY = 'sts_mobile_cfg_v1';
+  const OAUTH_SCOPES = [
+    'openid',
+    'email',
+    'profile',
+    'https://www.googleapis.com/auth/spreadsheets',
+    'https://www.googleapis.com/auth/drive.readonly',
+    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/calendar.readonly',
+  ].join(' ');
+
+  const ATT_DETAIL_HEADERS = [
+    '날짜', '학번', '번호', '성명', '구분', '사유', '세부인정',
+    '체험학습', '교시', '비고', '서류제출', '체험보고서', '수정시각', '상태',
+  ];
+  const CN_DETAIL_HEADERS = ['ID', '날짜', '학번', '성명', '분류', '내용', '후속조치', '수정시각', '상태'];
+  const TODO_HEADERS = ['제목', '마감일', '완료여부', '연계학생', 'ID', '수정시각', '상태'];
+
+  const TYPES = ['결석', '지각', '조퇴', '결과', '보류'];
+  const REASONS = ['질병', '미인정', '기타', '출석인정'];
+  const SUB_RECOGNITIONS = ['교외체험학습', '생리', '공문'];
+  const DAY_PERIODS = ['조회', '1교시', '2교시', '3교시', '4교시', '5교시', '6교시', '7교시', '종례'];
+  const DEFAULT_TIMES = {
+    조회: ['08:30', '08:40'],
+    '1교시': ['08:40', '09:30'],
+    '2교시': ['09:40', '10:30'],
+    '3교시': ['10:40', '11:30'],
+    '4교시': ['11:40', '12:30'],
+    '5교시': ['13:40', '14:30'],
+    '6교시': ['14:40', '15:30'],
+    '7교시': ['15:40', '16:30'],
+    종례: ['16:30', '16:40'],
+  };
+  const NOTE_BADGES = ['몸살', '감기', '두통', '태만', '체대입시', '생리통', '교외체험'];
+  const AUTO_BADGE_BY_SUBTYPE = { 생리: '생리통', 교외체험학습: '교외체험' };
+  const AUTO_BADGE_BY_REASON = { 질병: '몸살', 미인정: '태만' };
+  const CN_CATS = ['일반상담', '학업·진로', '교우·생활', '학부모통화', '출결상담'];
+
+  function hhmmToMin(s) {
+    const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  function defaultPeriodForType(type, list = DAY_PERIODS) {
+    if (type === '결석' || type === '보류') return `${list[0]}~${list[list.length - 1]}`;
+    if (type === '지각') return list[0];
+    if (type === '조퇴') return list[list.length - 1];
+    return '';
+  }
+
+  function autoPeriodForNow(type, list = DAY_PERIODS, now = new Date()) {
+    if (type === '결석' || type === '보류') return `${list[0]}~${list[list.length - 1]}`;
+    if (type !== '지각' && type !== '조퇴') return '';
+    const hMin = now.getHours() * 60 + now.getMinutes();
+    const mapped = list
+      .map((lbl, idx) => {
+        const pair = DEFAULT_TIMES[lbl];
+        const s = hhmmToMin(pair?.[0]);
+        const e = hhmmToMin(pair?.[1]);
+        return s !== null && e !== null ? { idx, lbl, s, e } : null;
+      })
+      .filter(Boolean);
+    let inside = -1;
+    let prev = null;
+    let next = null;
+    for (const m of mapped) {
+      if (m.s <= hMin && hMin < m.e) { inside = m.idx; break; }
+      if (m.e <= hMin) prev = m;
+      if (m.s > hMin && !next) next = m;
+    }
+    if (type === '지각') {
+      const idx = inside !== -1 ? inside : (prev ? prev.idx : 1);
+      return idx <= 0 ? list[0] : `${list[0]}~${list[idx]}`;
+    }
+    const idx = inside !== -1 ? inside : (next ? next.idx : Math.max(1, list.length - 4));
+    return idx >= list.length - 1 ? list[list.length - 1] : `${list[idx]}~${list[list.length - 1]}`;
+  }
+
+  function parsePeriodIndices(periodStr, type, list = DAY_PERIODS) {
+    if (type === '결석') return list.map((_, i) => i);
+    if (!['지각', '조퇴', '결과'].includes(type) || !periodStr) return [];
+    const raw = String(periodStr).trim();
+    if (type === '결과') {
+      const set = new Set();
+      raw.split(',').map((x) => x.trim()).filter(Boolean).forEach((part) => {
+        if (part.includes('~')) {
+          const [a, b] = part.split('~').map((x) => x.trim());
+          const ia = list.indexOf(a);
+          const ib = list.indexOf(b);
+          if (ia !== -1 && ib !== -1) {
+            for (let k = Math.min(ia, ib); k <= Math.max(ia, ib); k++) set.add(k);
+          }
+        } else {
+          const idx = list.indexOf(part);
+          if (idx !== -1) set.add(idx);
+        }
+      });
+      return Array.from(set).sort((a, b) => a - b);
+    }
+    if (raw.includes('~')) {
+      const [a, b] = raw.split('~').map((x) => x.trim());
+      const ia = list.indexOf(a);
+      const ib = list.indexOf(b);
+      if (ia !== -1 && ib !== -1) {
+        const lo = Math.min(ia, ib);
+        const hi = Math.max(ia, ib);
+        return Array.from({ length: hi - lo + 1 }, (_, k) => lo + k);
+      }
+      if (type === '지각' && ib !== -1) return Array.from({ length: ib + 1 }, (_, k) => k);
+      if (type === '조퇴' && ia !== -1) return Array.from({ length: list.length - ia }, (_, k) => ia + k);
+    }
+    const idx = list.indexOf(raw);
+    if (idx === -1) return [];
+    if (type === '지각') return Array.from({ length: idx + 1 }, (_, k) => k);
+    if (type === '조퇴') return Array.from({ length: list.length - idx }, (_, k) => idx + k);
+    return [idx];
+  }
+
+  function togglePeriodSelection(idx, type, list = DAY_PERIODS, currentStr = '') {
+    if (type === '결석') return `${list[0]}~${list[list.length - 1]}`;
+    if (type === '지각') return idx <= 0 ? list[0] : `${list[0]}~${list[idx]}`;
+    if (type === '조퇴') return idx >= list.length - 1 ? list[list.length - 1] : `${list[idx]}~${list[list.length - 1]}`;
+    if (type === '결과') {
+      const set = new Set(parsePeriodIndices(currentStr, '결과', list));
+      if (set.has(idx)) set.delete(idx);
+      else set.add(idx);
+      return Array.from(set).sort((a, b) => a - b).map((i) => list[i]).filter(Boolean).join(', ');
+    }
+    return list[idx] || list[0];
+  }
+
+  const root = document.getElementById('mobile-root');
+  const modalRoot = document.getElementById('mobile-modal-root');
+  const toastRoot = document.getElementById('mobile-toast-root');
+
+  const esc = (s) =>
+    String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const todayStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+  const shiftDate = (iso, deltaDays) => {
+    const d = new Date(`${iso}T00:00:00`);
+    d.setDate(d.getDate() + deltaDays);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+  const formatDateDay = (iso) => {
+    if (!iso) return '';
+    const d = new Date(`${iso}T00:00:00`);
+    const days = ['일', '월', '화', '수', '목', '금', '토'];
+    return `${iso} (${days[d.getDay()]})`;
+  };
+  const utcNowIso = () => new Date().toISOString().slice(0, 19) + 'Z';
+
+  let toastTimer = null;
+  function showToast(msg, tone = 'info') {
+    clearTimeout(toastTimer);
+    const cls = tone === 'error' ? 'is-err' : tone === 'success' ? 'is-ok' : '';
+    toastRoot.innerHTML = `<div class="m-toast ${cls}">${esc(msg)}</div>`;
+    toastTimer = setTimeout(() => { toastRoot.innerHTML = ''; }, 2800);
+  }
+
+  function loadCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+      return {
+        clientId: String(raw.clientId || '').trim(),
+        sheetId: String(raw.sheetId || '').trim(),
+        sheetTitle: String(raw.sheetTitle || '').trim(),
+        atptCode: String(raw.atptCode || '').trim(),
+        schoolCode: String(raw.schoolCode || '').trim(),
+        schoolName: String(raw.schoolName || '').trim(),
+      };
+    } catch {
+      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '' };
+    }
+  }
+
+  function saveCfg(cfg) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+  }
+
+  function extractSheetId(val) {
+    const s = String(val || '').trim();
+    if (s.includes('/d/')) return s.split('/d/')[1].split('/')[0];
+    return s;
+  }
+
+  const initialCfg = loadCfg();
+  const qp = new URLSearchParams(window.location.search);
+  const hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+  let cfgChanged = false;
+  const pickParam = (k1, k2) => (hp.get(k1) || qp.get(k2) || '').trim();
+  const inCid = pickParam('c', 'clientId');
+  const inSid = pickParam('s', 'sheetId');
+  const inTitle = pickParam('t', 'sheetTitle');
+  const inAtpt = pickParam('a', 'atptCode');
+  const inSc = pickParam('sc', 'schoolCode');
+  const inSn = pickParam('sn', 'schoolName');
+  if (inCid) { initialCfg.clientId = inCid; cfgChanged = true; }
+  if (inSid) { initialCfg.sheetId = extractSheetId(inSid); cfgChanged = true; }
+  if (inTitle) { initialCfg.sheetTitle = inTitle; cfgChanged = true; }
+  if (inAtpt) { initialCfg.atptCode = inAtpt; cfgChanged = true; }
+  if (inSc) { initialCfg.schoolCode = inSc; cfgChanged = true; }
+  if (inSn) { initialCfg.schoolName = inSn; cfgChanged = true; }
+  if (cfgChanged) {
+    saveCfg(initialCfg);
+    try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+  }
+
+  const S = {
+    cfg: initialCfg,
+    accessToken: '',
+    tokenExpiresAt: 0,
+    user: null,
+    demoMode: false,
+    busy: false,
+    showSecrets: false,
+    authError: '',
+    lastSyncAt: '',
+    activeTab: 'home', // home | attendance | todos | counseling | schedule | sync
+    mealsToday: [],
+    mealsLoadedDate: '',
+    mealStatus: '', // '' | 'loading' | 'ok' | 'empty' | 'error'
+    schoolResults: [],
+    schoolSearchQuery: '',
+    schoolSearching: false,
+    selectedDate: todayStr(),
+    showCalendar: false,
+    attFilter: 'all', // all | today | missing | hold
+    attSearch: '',
+    todoFilter: 'pending', // pending | done | all
+    cnSearch: '',
+    cnStudentKey: '',
+    ttDay: (() => {
+      const dow = new Date().getDay();
+      return dow >= 1 && dow <= 5 ? ['일', '월', '화', '수', '목', '금', '토'][dow] : '월';
+    })(),
+    driveSheets: [],
+    students: [], // [{studentId, number, name, studentPhone, parentPhone}]
+    attMap: {}, // key `${stKey}|${date}` -> {date, studentId, number, name, type, reason, recognitionSubType, isExperiential, period, note, reportSubmitted, expReportSubmitted, updatedAt, status}
+    todos: [], // [{id, title, dueDate, completed, studentName, updatedAt, status}]
+    counseling: [], // [{id, date, studentId, name, category, content, followUp, updatedAt, status}]
+    timetable: {}, // `${day}_${period}` -> {teacher, classSubj}
+    admissions: [],
+    lessons: [],
+    calendarEvents: [],
+  };
+
+  function studentKeyOf(st) {
+    return String(st?.studentId || st?.number || st?.name || '').trim();
+  }
+
+  function isDocRequired(rec) {
+    if (!rec || rec.status === 'deleted' || rec.type === '보류') return false;
+    if (rec.type === '결석' && (rec.reason === '질병' || rec.reason === '출석인정')) return true;
+    if ((rec.type === '지각' || rec.type === '조퇴' || rec.type === '결과') && rec.reason === '출석인정') return true;
+    return false;
+  }
+
+  // ==================== Google API Client ====================
+
+  let gisTokenClient = null;
+
+  async function waitForGsi(maxMs = 3000) {
+    const start = Date.now();
+    while (!window.google?.accounts?.oauth2) {
+      if (Date.now() - start > maxMs) return false;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return true;
+  }
+
+  async function ensureSignedIn() {
+    if (S.demoMode) return 'demo';
+    if (S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
+      return S.accessToken;
+    }
+    if (!S.cfg.clientId) {
+      throw new Error('먼저 [연동] 탭의 고급 설정에 Google OAuth Client ID를 입력하세요.');
+    }
+    const ready = await waitForGsi(3000);
+    if (!ready) {
+      throw new Error('Google 로그인 라이브러리(accounts.google.com)를 불러오지 못했습니다. 기관 방화벽 또는 네트워크 연결을 확인하세요.');
+    }
+    return new Promise((resolve, reject) => {
+      gisTokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: S.cfg.clientId,
+        scope: OAUTH_SCOPES,
+        callback: (resp) => {
+          if (resp.error) {
+            reject(new Error(resp.error_description || resp.error));
+            return;
+          }
+          S.authError = '';
+          S.accessToken = resp.access_token;
+          S.tokenExpiresAt = Date.now() + Number(resp.expires_in || 3500) * 1000;
+          resolve(S.accessToken);
+        },
+        error_callback: (err) => {
+          const etype = err?.type || '';
+          if (etype === 'popup_failed_to_open') {
+            reject(new Error('브라우저가 구글 로그인 팝업 창을 차단했습니다. 주소창 오른쪽 팝업 차단을 허용해 주세요.'));
+          } else if (etype === 'popup_closed') {
+            reject(new Error(`구글 로그인 팝업이 닫혔습니다. 창에 origin_mismatch 오류가 떴다면 Google Cloud Console → [승인된 자바스크립트 원본]에 ${window.location.origin} 을 추가하세요.`));
+          } else {
+            reject(new Error(err?.message || `구글 로그인에 실패했습니다 (${etype || '인증 취소'}).`));
+          }
+        },
+      });
+      gisTokenClient.requestAccessToken({ prompt: S.user ? '' : 'consent' });
+    });
+  }
+
+  async function gFetch(url, opts = {}) {
+    const token = await ensureSignedIn();
+    const res = await fetch(url, {
+      ...opts,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+      },
+    });
+    const text = await res.text();
+    let json = {};
+    try { json = text ? JSON.parse(text) : {}; } catch {}
+    if (!res.ok) {
+      const msg = json?.error?.message || `Google API 오류 (${res.status})`;
+      throw new Error(msg);
+    }
+    return json;
+  }
+
+  async function fetchUserInfo() {
+    S.user = await gFetch('https://www.googleapis.com/oauth2/v2/userinfo');
+  }
+
+  async function fetchDriveSpreadsheets() {
+    const q = encodeURIComponent("mimeType='application/vnd.google-apps.spreadsheet' and trashed=false");
+    const fields = encodeURIComponent('files(id,name,modifiedTime,webViewLink)');
+    const data = await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&pageSize=30&fields=${fields}`);
+    S.driveSheets = data.files || [];
+    if (!S.cfg.sheetId && S.driveSheets.length > 0) {
+      const auto = S.driveSheets.find((f) => f.name.includes('통합') || f.name.includes('스마트교무실')) || S.driveSheets[0];
+      S.cfg.sheetId = auto.id;
+      S.cfg.sheetTitle = auto.name;
+      saveCfg(S.cfg);
+    }
+  }
+
+  async function ensureSheetTabs(sid, neededTabs) {
+    const meta = await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}?fields=properties.title,sheets.properties.title`);
+    if (meta?.properties?.title && !S.cfg.sheetTitle) {
+      S.cfg.sheetTitle = meta.properties.title;
+      saveCfg(S.cfg);
+    }
+    const existing = new Set((meta.sheets || []).map((sh) => sh.properties?.title || ''));
+    const missing = neededTabs.filter((t) => !existing.has(t));
+    if (missing.length > 0) {
+      await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}:batchUpdate`, {
+        method: 'POST',
+        body: JSON.stringify({ requests: missing.map((t) => ({ addSheet: { properties: { title: t } } })) }),
+      });
+    }
+    return existing;
+  }
+
+  async function readSheetValues(sid, rangeA1) {
+    try {
+      const data = await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(rangeA1)}`);
+      return data.values || [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function writeSheetValues(sid, tabName, rows) {
+    const clr = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1:Z3000`)}:clear`;
+    await gFetch(clr, { method: 'POST', body: '{}' });
+    if (!rows.length) return;
+    const upd = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1`)}?valueInputOption=USER_ENTERED`;
+    await gFetch(upd, { method: 'PUT', body: JSON.stringify({ values: rows }) });
+  }
+
+  // ==================== Parsing & Merging (Parity with PC Python) ====================
+
+  function parseStudentsFromAttendanceTab(rows) {
+    const list = [];
+    rows.forEach((r, idx) => {
+      if (idx === 0 && (r[0] === '학번' || r[1] === '번호' || r[2] === '성명')) return;
+      const sid = String(r[0] || '').trim();
+      const num = String(r[1] || '').trim();
+      const name = String(r[2] || '').trim();
+      if (!name && !sid) return;
+      list.push({
+        studentId: sid || num || String(idx),
+        number: Number(num) || idx,
+        name: name || sid,
+        studentPhone: String(r[4] || '').trim(),
+        parentPhone: String(r[5] || '').trim(),
+      });
+    });
+    return list;
+  }
+
+  function parseAttDetailRows(rows) {
+    const map = {};
+    rows.forEach((r, idx) => {
+      if (idx === 0 && (r[0] === '날짜' || r[0] === 'date')) return;
+      const v = Array.from({ length: 14 }, (_, i) => String(r[i] || '').trim());
+      const [date, sid, num, name, type, reason, sub, exp, period, note, rep, expRep, updatedAt, status] = v;
+      if (!date) return;
+      const stKey = sid || num || name;
+      if (!stKey) return;
+      const key = `${stKey}|${date}`;
+      const rec = {
+        date,
+        studentId: sid,
+        number: num,
+        name,
+        type: type || '결석',
+        reason: reason || (type === '보류' ? '보류' : '질병'),
+        recognitionSubType: sub,
+        isExperiential: exp.toUpperCase() === 'Y' || sub === '교외체험학습',
+        period,
+        note,
+        reportSubmitted: rep.toUpperCase() === 'Y',
+        expReportSubmitted: expRep.toUpperCase() === 'Y',
+        updatedAt: updatedAt || '1970-01-01T00:00:00Z',
+        status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
+      };
+      if (!map[key] || rec.updatedAt >= map[key].updatedAt) {
+        map[key] = rec;
+      }
+    });
+    return map;
+  }
+
+  function buildAttDetailRows(attMap) {
+    const rows = [ATT_DETAIL_HEADERS];
+    const items = Object.values(attMap).sort((a, b) => (a.date || '').localeCompare(b.date || '') || String(a.studentId || '').localeCompare(String(b.studentId || '')));
+    for (const r of items) {
+      rows.push([
+        r.date || '',
+        r.studentId || '',
+        String(r.number || ''),
+        r.name || '',
+        r.status === 'deleted' ? '' : (r.type || ''),
+        r.status === 'deleted' ? '' : (r.reason || ''),
+        r.status === 'deleted' ? '' : (r.recognitionSubType || ''),
+        r.status === 'deleted' ? '' : (r.isExperiential ? 'Y' : ''),
+        r.status === 'deleted' ? '' : (r.period || ''),
+        r.status === 'deleted' ? '' : (r.note || ''),
+        r.status === 'deleted' ? '' : (r.reportSubmitted ? 'Y' : ''),
+        r.status === 'deleted' ? '' : (r.expReportSubmitted ? 'Y' : ''),
+        r.updatedAt || utcNowIso(),
+        r.status || 'active',
+      ]);
+    }
+    return rows;
+  }
+
+  function buildAttSummaryRows(students, attMap) {
+    const rows = [['학번', '번호', '성명', '출결요약', '학생연락처', '보호자연락처']];
+    for (const st of students) {
+      const k = studentKeyOf(st);
+      const recs = Object.values(attMap)
+        .filter((r) => r.status !== 'deleted' && (r.studentId === st.studentId || `${r.studentId || r.number || r.name}` === k || r.name === st.name))
+        .sort((a, b) => a.date.localeCompare(b.date));
+      const summary = recs.map((r) => `${r.date} ${r.type}(${r.reason})`).join('; ');
+      rows.push([st.studentId, String(st.number), st.name, summary, st.studentPhone || '', st.parentPhone || '']);
+    }
+    return rows;
+  }
+
+  function parseTodoRows(rows) {
+    const byId = {};
+    rows.forEach((r, idx) => {
+      if (idx === 0 && (r[0] === '제목' || r[0] === 'title')) return;
+      const v = Array.from({ length: 7 }, (_, i) => String(r[i] || '').trim());
+      const [title, dueDate, doneLbl, studentName, rawId, updatedAt, status] = v;
+      if (!title && !rawId) return;
+      const id = rawId || `m_td_${idx}_${title.slice(0, 8)}`;
+      const item = {
+        id,
+        title,
+        dueDate,
+        completed: doneLbl === '완료' || doneLbl.toUpperCase() === 'Y' || doneLbl.toLowerCase() === 'true',
+        studentName,
+        updatedAt: updatedAt || '1970-01-01T00:00:00Z',
+        status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
+      };
+      if (!byId[id] || item.updatedAt >= byId[id].updatedAt) byId[id] = item;
+    });
+    return Object.values(byId);
+  }
+
+  function buildTodoRows(todos) {
+    const rows = [TODO_HEADERS];
+    for (const td of todos) {
+      rows.push([
+        td.status === 'deleted' ? '' : (td.title || ''),
+        td.status === 'deleted' ? '' : (td.dueDate || ''),
+        td.status === 'deleted' ? '' : (td.completed ? '완료' : '진행중'),
+        td.status === 'deleted' ? '' : (td.studentName || ''),
+        td.id || '',
+        td.updatedAt || utcNowIso(),
+        td.status || 'active',
+      ]);
+    }
+    return rows;
+  }
+
+  function parseCounselingRows(rows) {
+    const byId = {};
+    rows.forEach((r, idx) => {
+      if (idx === 0 && (r[0] === 'ID' || r[0] === 'id')) return;
+      const v = Array.from({ length: 9 }, (_, i) => String(r[i] || '').trim());
+      const [id, date, sid, name, category, content, followUp, updatedAt, status] = v;
+      if (!id && !content) return;
+      const rid = id || `cn_m_${idx}`;
+      const item = {
+        id: rid,
+        date: date || todayStr(),
+        studentId: sid,
+        name,
+        category: category || '일반상담',
+        content,
+        followUp,
+        updatedAt: updatedAt || '1970-01-01T00:00:00Z',
+        status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
+      };
+      if (!byId[rid] || item.updatedAt >= byId[rid].updatedAt) byId[rid] = item;
+    });
+    return Object.values(byId).sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  }
+
+  function buildCounselingDetailRows(list) {
+    const rows = [CN_DETAIL_HEADERS];
+    for (const c of list) {
+      rows.push([
+        c.id,
+        c.status === 'deleted' ? '' : c.date,
+        c.status === 'deleted' ? '' : c.studentId,
+        c.status === 'deleted' ? '' : c.name,
+        c.status === 'deleted' ? '' : c.category,
+        c.status === 'deleted' ? '' : c.content,
+        c.status === 'deleted' ? '' : (c.followUp || ''),
+        c.updatedAt || utcNowIso(),
+        c.status || 'active',
+      ]);
+    }
+    return rows;
+  }
+
+  function buildCounselingSummaryRows(students, list) {
+    const rows = [['학번', '성명', '상담누가(C열)', '학생연락처', '보호자연락처']];
+    for (const st of students) {
+      const recs = list.filter((c) => c.status !== 'deleted' && (c.studentId === st.studentId || c.name === st.name));
+      const str = recs.map((r) => `[${r.date} ${r.category}] ${r.content}`).join(' / ');
+      rows.push([st.studentId, st.name, str, st.studentPhone || '', st.parentPhone || '']);
+    }
+    return rows;
+  }
+
+  function parseTimetableRows(rows) {
+    const map = {};
+    rows.forEach((r, idx) => {
+      if (idx === 0 && r[0] === '요일_교시') return;
+      const k = String(r[0] || '').trim();
+      if (!k) return;
+      if (k === '__학교__') {
+        const parts = String(r[1] || '').split('|');
+        const atpt = (parts[0] || '').trim();
+        const sc = (parts[1] || '').trim();
+        const sn = String(r[2] || '').trim();
+        if (atpt && sc) {
+          S.cfg.atptCode = atpt;
+          S.cfg.schoolCode = sc;
+          if (sn) S.cfg.schoolName = sn;
+          saveCfg(S.cfg);
+        }
+        return;
+      }
+      map[k] = { teacher: String(r[1] || '').trim(), classSubj: String(r[2] || '').trim() };
+    });
+    return map;
+  }
+
+  // ==================== Full Refresh / Read-Before-Write Sync ====================
+
+  async function syncAllFromGoogle(silent = false) {
+    if (S.demoMode) {
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      if (!silent) showToast('체험 모드 데이터가 갱신되었습니다.', 'success');
+      render();
+      return;
+    }
+    if (!S.cfg.sheetId) {
+      showToast('먼저 [연동] 탭에서 통합 구글 시트를 선택하세요.', 'error');
+      S.activeTab = 'sync';
+      render();
+      return;
+    }
+    S.busy = true;
+    render();
+    try {
+      const sid = S.cfg.sheetId;
+      await ensureSheetTabs(sid, ['출결기록', '출결상세', '상담일지', '상담상세', '할일관리', '시간표']);
+      const [attRows, detRows, tdRows, cnRows, ttRows, admRows, lesRows] = await Promise.all([
+        readSheetValues(sid, '출결기록!A1:F300'),
+        readSheetValues(sid, '출결상세!A1:N3000'),
+        readSheetValues(sid, '할일관리!A1:G1500'),
+        readSheetValues(sid, '상담상세!A1:I2000'),
+        readSheetValues(sid, '시간표!A1:C100'),
+        readSheetValues(sid, '대입관리!A1:D300'),
+        readSheetValues(sid, '수업자료실!A1:C300'),
+      ]);
+
+      S.students = parseStudentsFromAttendanceTab(attRows);
+      S.attMap = parseAttDetailRows(detRows);
+      S.todos = parseTodoRows(tdRows);
+      S.counseling = parseCounselingRows(cnRows);
+      S.timetable = parseTimetableRows(ttRows);
+      S.admissions = admRows.slice(1).filter((r) => r.length >= 3);
+      S.lessons = lesRows.slice(1).filter((r) => r.length >= 2);
+      fetchTodayMeals(true);
+
+      // Google Calendar upcoming events
+      try {
+        const tMin = new Date(Date.now() - 3 * 86400000).toISOString();
+        const tMax = new Date(Date.now() + 90 * 86400000).toISOString();
+        const calData = await gFetch(
+          `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(tMin)}&timeMax=${encodeURIComponent(tMax)}&singleEvents=true&orderBy=startTime&maxResults=40`
+        );
+        S.calendarEvents = (calData.items || []).map((ev) => ({
+          id: ev.id,
+          title: ev.summary || '(제목 없음)',
+          date: (ev.start?.date || ev.start?.dateTime || '').slice(0, 10),
+          time: ev.start?.dateTime ? ev.start.dateTime.slice(11, 16) : '종일',
+        }));
+      } catch {
+        S.calendarEvents = [];
+      }
+
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      if (!silent) showToast(`구글 시트 동기화 완료 (학생 ${S.students.length}명)`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  async function saveAttendanceMutation(student, date, patchOrDelete) {
+    const stKey = studentKeyOf(student);
+    const key = `${stKey}|${date}`;
+    const nowTs = utcNowIso();
+
+    // Enforce monthly 1-time menstrual rule
+    if (patchOrDelete !== 'delete') {
+      const rec = patchOrDelete;
+      if (rec.type !== '보류' && rec.reason === '출석인정' && rec.recognitionSubType === '생리') {
+        const ym = date.slice(0, 7);
+        const dup = Object.values(S.attMap).find(
+          (r) =>
+            r.status !== 'deleted' &&
+            (r.studentId === student.studentId || studentKeyOf(r) === stKey) &&
+            r.date !== date &&
+            r.date.startsWith(ym) &&
+            r.type !== '보류' &&
+            r.reason === '출석인정' &&
+            r.recognitionSubType === '생리'
+        );
+        if (dup) {
+          throw new Error(`${ym}월에는 생리 출석인정을 월 1회만 등록할 수 있습니다. (이미 ${dup.date} 등록됨)`);
+        }
+      }
+    }
+
+    const applyToMap = (targetMap) => {
+      if (patchOrDelete === 'delete') {
+        targetMap[key] = {
+          ...(targetMap[key] || {}),
+          date,
+          studentId: student.studentId,
+          number: String(student.number),
+          name: student.name,
+          updatedAt: nowTs,
+          status: 'deleted',
+        };
+      } else {
+        targetMap[key] = {
+          date,
+          studentId: student.studentId,
+          number: String(student.number),
+          name: student.name,
+          type: patchOrDelete.type,
+          reason: patchOrDelete.type === '보류' ? '보류' : patchOrDelete.reason,
+          recognitionSubType: patchOrDelete.reason === '출석인정' ? (patchOrDelete.recognitionSubType || '') : '',
+          isExperiential: patchOrDelete.reason === '출석인정' && patchOrDelete.recognitionSubType === '교외체험학습',
+          period: patchOrDelete.period || '',
+          note: (patchOrDelete.note || '').replace(/\n/g, ' ').trim(),
+          reportSubmitted: Boolean(patchOrDelete.reportSubmitted),
+          expReportSubmitted: Boolean(patchOrDelete.expReportSubmitted),
+          updatedAt: nowTs,
+          status: 'active',
+        };
+      }
+    };
+
+    if (S.demoMode) {
+      applyToMap(S.attMap);
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      render();
+      return;
+    }
+
+    const sid = S.cfg.sheetId;
+    await ensureSheetTabs(sid, ['출결기록', '출결상세']);
+    // Read-before-write merge so PC edits on other students are never overwritten
+    const remoteRows = await readSheetValues(sid, '출결상세!A1:N3000');
+    const mergedMap = parseAttDetailRows(remoteRows);
+    for (const [k, v] of Object.entries(S.attMap)) {
+      if (!mergedMap[k] || v.updatedAt > mergedMap[k].updatedAt) mergedMap[k] = v;
+    }
+    applyToMap(mergedMap);
+    await writeSheetValues(sid, '출결상세', buildAttDetailRows(mergedMap));
+    await writeSheetValues(sid, '출결기록', buildAttSummaryRows(S.students, mergedMap));
+    S.attMap = mergedMap;
+    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    render();
+  }
+
+  async function saveTodoMutation(mutator) {
+    if (S.demoMode) {
+      mutator(S.todos);
+      render();
+      return;
+    }
+    const sid = S.cfg.sheetId;
+    await ensureSheetTabs(sid, ['할일관리']);
+    const remote = parseTodoRows(await readSheetValues(sid, '할일관리!A1:G1500'));
+    const byId = {};
+    for (const t of remote) byId[t.id] = t;
+    for (const t of S.todos) {
+      if (!byId[t.id] || t.updatedAt > byId[t.id].updatedAt) byId[t.id] = t;
+    }
+    const mergedList = Object.values(byId);
+    mutator(mergedList);
+    await writeSheetValues(sid, '할일관리', buildTodoRows(mergedList));
+    S.todos = mergedList;
+    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    render();
+  }
+
+  async function saveCounselingMutation(mutator) {
+    if (S.demoMode) {
+      mutator(S.counseling);
+      render();
+      return;
+    }
+    const sid = S.cfg.sheetId;
+    await ensureSheetTabs(sid, ['상담일지', '상담상세']);
+    const remote = parseCounselingRows(await readSheetValues(sid, '상담상세!A1:I2000'));
+    const byId = {};
+    for (const c of remote) byId[c.id] = c;
+    for (const c of S.counseling) {
+      if (!byId[c.id] || c.updatedAt > byId[c.id].updatedAt) byId[c.id] = c;
+    }
+    const mergedList = Object.values(byId);
+    mutator(mergedList);
+    mergedList.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    await writeSheetValues(sid, '상담상세', buildCounselingDetailRows(mergedList));
+    await writeSheetValues(sid, '상담일지', buildCounselingSummaryRows(S.students, mergedList));
+    S.counseling = mergedList;
+    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    render();
+  }
+
+  // ==================== Fictional Sample Demo Mode (Zero Real Data) ====================
+
+  function enableDemoMode() {
+    S.demoMode = true;
+    S.user = { name: '체험 교사', email: 'demo@example.com' };
+    const td = todayStr();
+    S.students = [
+      { studentId: '10101', number: 1, name: '김예시', studentPhone: '010-0000-0001', parentPhone: '010-0000-1001' },
+      { studentId: '10102', number: 2, name: '이샘플', studentPhone: '010-0000-0002', parentPhone: '010-0000-1002' },
+      { studentId: '10103', number: 3, name: '박모의', studentPhone: '010-0000-0003', parentPhone: '010-0000-1003' },
+      { studentId: '10104', number: 4, name: '최테스트', studentPhone: '010-0000-0004', parentPhone: '010-0000-1004' },
+    ];
+    S.attMap = {
+      [`10101|${td}`]: {
+        date: td, studentId: '10101', number: '1', name: '김예시', type: '결석', reason: '질병',
+        recognitionSubType: '', isExperiential: false, period: '조회~종례', note: '감기 몸살',
+        reportSubmitted: false, expReportSubmitted: false, updatedAt: utcNowIso(), status: 'active',
+      },
+      [`10102|${td}`]: {
+        date: td, studentId: '10102', number: '2', name: '이샘플', type: '보류', reason: '보류',
+        recognitionSubType: '', isExperiential: false, period: '조회~종례', note: '연락 확인 중',
+        reportSubmitted: false, expReportSubmitted: false, updatedAt: utcNowIso(), status: 'active',
+      },
+    };
+    S.todos = [
+      { id: 'demo_td_1', title: '가정통신문 수합 확인', dueDate: td, completed: false, studentName: '', updatedAt: utcNowIso(), status: 'active' },
+      { id: 'demo_td_2', title: '김예시 학생 결석신고서 받기', dueDate: td, completed: false, studentName: '김예시', updatedAt: utcNowIso(), status: 'active' },
+    ];
+    S.counseling = [
+      { id: 'demo_cn_1', date: td, studentId: '10101', name: '김예시', category: '학부모통화', content: '병원 진료 후 내일 등교 예정', followUp: '진료확인서 수합', updatedAt: utcNowIso(), status: 'active' },
+    ];
+    S.timetable = {
+      [`${S.ttDay}_1`]: { teacher: '수학 (1-1)', classSubj: '국어' },
+      [`${S.ttDay}_2`]: { teacher: '공강', classSubj: '수학' },
+      [`${S.ttDay}_3`]: { teacher: '수학 (1-3)', classSubj: '영어' },
+      [`${S.ttDay}_4`]: { teacher: '공강', classSubj: '통합과학' },
+      [`${S.ttDay}_5`]: { teacher: '수학 (1-2)', classSubj: '체육' },
+    };
+    S.calendarEvents = [
+      { id: 'demo_ev_1', title: '2차 지필평가 시작', date: shiftDate(td, 3), time: '종일' },
+      { id: 'demo_ev_2', title: '학급 회의', date: shiftDate(td, 5), time: '15:30' },
+    ];
+    S.mealsToday = [
+      { type: '중식', calories: '650.4 Kcal', menu: '잡곡밥\n김치찌개\n돈까스\n시금치나물\n깍두기\n요구르트' },
+    ];
+    S.mealsLoadedDate = td;
+    S.lastSyncAt = '체험 모드';
+    S.activeTab = 'home';
+    showToast('체험 모드를 시작했습니다. (실제 구글 시트에는 저장되지 않습니다)', 'info');
+    render();
+  }
+
+  async function fetchTodayMeals(force = false) {
+    const td = todayStr();
+    if (S.demoMode) return;
+    if (!S.cfg.atptCode || !S.cfg.schoolCode) {
+      S.mealStatus = '';
+      S.mealsToday = [];
+      return;
+    }
+    if (!force && S.mealsLoadedDate === td && S.mealStatus === 'ok') return;
+    S.mealsLoadedDate = td;
+    S.mealStatus = 'loading';
+    try {
+      const ymd = td.replace(/-/g, '');
+      const url = `https://open.neis.go.kr/hub/mealServiceDietInfo?Type=json&pIndex=1&pSize=5&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&MLSV_YMD=${ymd}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        S.mealStatus = 'error';
+        if (S.activeTab === 'home') render();
+        return;
+      }
+      const data = await res.json();
+      const rows = data?.mealServiceDietInfo?.[1]?.row || [];
+      S.mealsToday = rows.map((r) => ({
+        type: String(r.MMEAL_SC_NM || '중식').trim(),
+        calories: String(r.CAL_INFO || '').trim(),
+        menu: String(r.DDISH_NM || '').replace(/<br\s*\/?>/gi, '\n').trim(),
+      }));
+      S.mealStatus = S.mealsToday.length > 0 ? 'ok' : 'empty';
+      if (S.activeTab === 'home') render();
+    } catch {
+      S.mealStatus = 'error';
+      if (S.activeTab === 'home') render();
+    }
+  }
+
+  async function searchSchoolsNeis(query) {
+    const q = String(query || '').trim();
+    if (q.length < 2) {
+      showToast('학교명을 2글자 이상 입력하세요.', 'error');
+      return;
+    }
+    S.schoolSearchQuery = q;
+    S.schoolSearching = true;
+    render();
+    try {
+      const url = `https://open.neis.go.kr/hub/schoolInfo?Type=json&pIndex=1&pSize=20&SCHUL_NM=${encodeURIComponent(q)}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('학교 검색 응답 오류');
+      const data = await res.json();
+      const rows = data?.schoolInfo?.[1]?.row || [];
+      S.schoolResults = rows.map((r) => ({
+        atptCode: String(r.ATPT_OFCDC_SC_CODE || '').trim(),
+        schoolCode: String(r.SD_SCHUL_CODE || '').trim(),
+        schoolName: String(r.SCHUL_NM || '').trim(),
+        office: String(r.ATPT_OFCDC_SC_NM || '').trim(),
+        address: String(r.ORG_RDNMA || '').trim(),
+      })).filter((x) => x.atptCode && x.schoolCode);
+      if (S.schoolResults.length === 0) {
+        showToast('검색된 학교가 없습니다. 학교명을 정확히 입력해 주세요.', 'info');
+      }
+    } catch (err) {
+      S.schoolResults = [];
+      showToast(`학교 검색 실패: ${err?.message || '네트워크 확인'}`, 'error');
+    } finally {
+      S.schoolSearching = false;
+      render();
+    }
+  }
+
+  // ==================== Modal: Attendance Editor Bottom Sheet ====================
+
+  function openAttendanceEditor(student, date) {
+    const stKey = studentKeyOf(student);
+    const existing = S.attMap[`${stKey}|${date}`];
+    const isActive = existing && existing.status !== 'deleted';
+    const form = {
+      type: isActive ? existing.type : '결석',
+      reason: isActive ? (existing.reason === '보류' ? '질병' : existing.reason) : '질병',
+      recognitionSubType: isActive ? (existing.recognitionSubType || '교외체험학습') : '교외체험학습',
+      period: isActive ? (existing.period || defaultPeriodForType(existing.type)) : defaultPeriodForType('결석'),
+      note: isActive ? (existing.note || '') : '',
+      reportSubmitted: isActive ? Boolean(existing.reportSubmitted) : false,
+      expReportSubmitted: isActive ? Boolean(existing.expReportSubmitted) : false,
+    };
+
+    const drawSheet = () => {
+      const isHold = form.type === '보류';
+      const activeIdxSet = new Set(parsePeriodIndices(form.period, form.type, DAY_PERIODS));
+      const showProofCheck = !isHold && (form.reason === '출석인정' || (form.type === '결석' && form.reason === '질병'));
+      const showExpCheck = !isHold && form.reason === '출석인정' && form.recognitionSubType === '교외체험학습';
+
+      modalRoot.innerHTML = `
+        <div class="m-sheet-backdrop" id="m-att-bg">
+          <div class="m-sheet-modal">
+            <div class="m-row">
+              <div>
+                <strong style="font-size:16px;">${esc(pad2(student.number))}번 ${esc(student.name)}</strong>
+                <div style="font-size:11.5px;color:#64748b;">${esc(formatDateDay(date))} 출결 입력 · 수정</div>
+              </div>
+              <button class="m-btn m-btn-sm" id="m-att-close">닫기</button>
+            </div>
+
+            ${student.parentPhone || student.studentPhone ? `
+              <div class="m-wrap">
+                ${student.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(student.parentPhone)}">📞 보호자 전화</a>
+                  <a class="m-btn m-btn-sm m-btn-soft-indigo" href="sms:${esc(student.parentPhone)}">✉️ 보호자 문자</a>` : ''}
+                ${student.studentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-emerald" href="tel:${esc(student.studentPhone)}">📞 학생 전화</a>` : ''}
+              </div>` : ''}
+
+            <div>
+              <div style="font-size:11.5px;font-weight:800;margin-bottom:5px;color:#475569;">1. 출결 구분</div>
+              <div class="m-seg-grid">
+                ${TYPES.map((t) => `<button type="button" class="m-seg-btn ${form.type === t ? 'is-on' : ''}" data-mt="${t}">${t}</button>`).join('')}
+              </div>
+            </div>
+
+            ${!isHold ? `
+              <div>
+                <div style="font-size:11.5px;font-weight:800;margin-bottom:5px;color:#475569;">2. 출결 사유</div>
+                <div class="m-seg-grid-4">
+                  ${REASONS.map((r) => `<button type="button" class="m-seg-btn ${form.reason === r ? 'is-on' : ''}" data-mr="${r}">${r}</button>`).join('')}
+                </div>
+              </div>
+
+              ${form.reason === '출석인정' ? `
+                <div>
+                  <div style="font-size:11.5px;font-weight:800;margin-bottom:5px;color:#475569;">출석인정 세부 분류</div>
+                  <div class="m-sub-grid">
+                    ${SUB_RECOGNITIONS.map((sr) => `<button type="button" class="m-seg-btn ${form.recognitionSubType === sr ? 'is-on' : ''}" data-msub="${esc(sr)}">${esc(sr)}</button>`).join('')}
+                  </div>
+                </div>` : ''}
+
+              <div>
+                <div class="m-row" style="margin-bottom:5px;">
+                  <span style="font-size:11.5px;font-weight:800;color:#475569;">3. 교시 선택 (<strong style="color:#0284c7;">${esc(form.period || '미선택')}</strong>)</span>
+                  <span style="font-size:10.5px;color:#64748b;">${form.type === '지각' ? '선택 시 조회~해당교시' : form.type === '조퇴' ? '선택 시 해당교시~종례' : form.type === '결과' ? '개별 교시 복수 선택' : '전 교시 자동'}</span>
+                </div>
+                <div class="m-period-grid">
+                  ${DAY_PERIODS.map((p, idx) => `<button type="button" class="m-seg-btn ${activeIdxSet.has(idx) ? 'is-on' : ''}" data-mpidx="${idx}">${esc(p.replace('교시', ''))}</button>`).join('')}
+                </div>
+              </div>
+
+              ${showProofCheck || showExpCheck ? `
+                <div class="m-wrap" style="background:#f8fafc;padding:9px 10px;border-radius:10px;border:1px solid var(--border);">
+                  ${showProofCheck ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;"><input type="checkbox" id="m-att-rep" ${form.reportSubmitted ? 'checked' : ''} /> 결석신고서 / 증빙 제출 완료</label>` : ''}
+                  ${showExpCheck ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;"><input type="checkbox" id="m-att-exp" ${form.expReportSubmitted ? 'checked' : ''} /> 체험학습 보고서 제출</label>` : ''}
+                </div>` : ''}
+            ` : '<div style="font-size:12px;color:#64748b;background:#f8fafc;padding:9px;border-radius:10px;">보류 상태로 저장되며 추후 확인 후 결석·지각·출석인정으로 확정할 수 있습니다.</div>'}
+
+            <div>
+              <div style="font-size:11.5px;font-weight:800;margin-bottom:5px;color:#475569;">4. 상세 사유 (나이스 문구)</div>
+              ${!isHold ? `
+                <div class="m-wrap" style="margin-bottom:6px;">
+                  ${NOTE_BADGES.map((bg) => `<button type="button" class="m-badge-chip ${form.note.trim() === bg ? 'is-on' : ''}" data-mbadge="${esc(bg)}">${esc(bg)}</button>`).join('')}
+                </div>` : ''}
+              <input id="m-att-note" class="m-input" value="${esc(form.note)}" placeholder="예: 감기 몸살, 학부모 통화 완료" />
+            </div>
+
+            <div class="m-row" style="margin-top:4px;">
+              ${isActive ? '<button class="m-btn m-btn-soft-rose" id="m-att-del">기록 삭제</button>' : '<span></span>'}
+              <button class="m-btn m-btn-primary" id="m-att-save" style="flex:1;max-width:220px;">구글 시트에 저장</button>
+            </div>
+          </div>
+        </div>`;
+
+      modalRoot.querySelector('#m-att-close').onclick = () => { modalRoot.innerHTML = ''; };
+      modalRoot.querySelector('#m-att-bg').onclick = (e) => { if (e.target.id === 'm-att-bg') modalRoot.innerHTML = ''; };
+      modalRoot.querySelectorAll('[data-mt]').forEach((b) => {
+        b.onclick = () => {
+          const nextType = b.dataset.mt;
+          form.type = nextType;
+          if (nextType === '보류') {
+            form.period = defaultPeriodForType('결석', DAY_PERIODS);
+          } else if (nextType === '지각' || nextType === '조퇴') {
+            form.period = autoPeriodForNow(nextType, DAY_PERIODS);
+          } else {
+            form.period = defaultPeriodForType(nextType, DAY_PERIODS);
+          }
+          drawSheet();
+        };
+      });
+      modalRoot.querySelectorAll('[data-mr]').forEach((b) => {
+        b.onclick = () => {
+          const r = b.dataset.mr;
+          form.reason = r;
+          if (!form.note.trim()) {
+            form.note = r === '출석인정' ? (AUTO_BADGE_BY_SUBTYPE[form.recognitionSubType] || '') : (AUTO_BADGE_BY_REASON[r] || '');
+          }
+          drawSheet();
+        };
+      });
+      modalRoot.querySelectorAll('[data-msub]').forEach((b) => {
+        b.onclick = () => {
+          const sub = b.dataset.msub;
+          form.recognitionSubType = sub;
+          if (AUTO_BADGE_BY_SUBTYPE[sub]) form.note = AUTO_BADGE_BY_SUBTYPE[sub];
+          drawSheet();
+        };
+      });
+      modalRoot.querySelectorAll('[data-mpidx]').forEach((b) => {
+        b.onclick = () => {
+          form.period = togglePeriodSelection(Number(b.dataset.mpidx), form.type, DAY_PERIODS, form.period);
+          drawSheet();
+        };
+      });
+      modalRoot.querySelectorAll('[data-mbadge]').forEach((b) => {
+        b.onclick = () => {
+          const val = b.dataset.mbadge;
+          form.note = form.note.trim() === val ? '' : val;
+          drawSheet();
+        };
+      });
+      const repEl = modalRoot.querySelector('#m-att-rep');
+      if (repEl) repEl.onchange = (e) => { form.reportSubmitted = e.target.checked; };
+      const expEl = modalRoot.querySelector('#m-att-exp');
+      if (expEl) expEl.onchange = (e) => { form.expReportSubmitted = e.target.checked; };
+      modalRoot.querySelector('#m-att-note').oninput = (e) => { form.note = e.target.value; };
+
+      const delBtn = modalRoot.querySelector('#m-att-del');
+      if (delBtn) delBtn.onclick = async () => {
+        if (!confirm(`${student.name} 학생의 ${date} 출결 기록을 삭제할까요?`)) return;
+        try {
+          delBtn.disabled = true;
+          await saveAttendanceMutation(student, date, 'delete');
+          modalRoot.innerHTML = '';
+          showToast('출결 기록을 삭제하고 시트에 반영했습니다.', 'info');
+        } catch (err) {
+          showToast(err.message, 'error');
+          delBtn.disabled = false;
+        }
+      };
+
+      const saveBtn = modalRoot.querySelector('#m-att-save');
+      saveBtn.onclick = async () => {
+        try {
+          saveBtn.disabled = true;
+          saveBtn.textContent = '저장 중...';
+          await saveAttendanceMutation(student, date, form);
+          modalRoot.innerHTML = '';
+          showToast(`${student.name} 출결 저장 및 시트 동기화 완료`, 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+          saveBtn.disabled = false;
+          saveBtn.textContent = '구글 시트에 저장';
+        }
+      };
+    };
+    drawSheet();
+  }
+
+  // ==================== Tab Renderers ====================
+
+  function renderHomeTab() {
+    const td = todayStr();
+    const activeRecs = Object.values(S.attMap).filter((r) => r.status !== 'deleted');
+    const todayRecs = activeRecs.filter((r) => r.date === td);
+    const pendingTodos = S.todos.filter((t) => t.status !== 'deleted' && !t.completed);
+    const dowNames = ['일', '월', '화', '수', '목', '금', '토'];
+    const nowDow = new Date(`${td}T00:00:00`).getDay();
+    const ttDay = nowDow >= 1 && nowDow <= 5 ? dowNames[nowDow] : '월';
+    const ttDayLabel = nowDow >= 1 && nowDow <= 5 ? `오늘(${ttDay}요일)` : '다가오는 월요일';
+
+    const upcomingEvs = [];
+    for (const ev of S.calendarEvents || []) {
+      if (ev.date >= td) upcomingEvs.push({ date: ev.date, title: ev.title, tag: '구글' });
+    }
+    for (const adm of S.admissions || []) {
+      if (adm[0] === '일정' && adm[1] >= td) upcomingEvs.push({ date: adm[1], title: adm[2], tag: adm[3] || '일정' });
+    }
+    upcomingEvs.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+    const attSnippet = todayRecs.length === 0
+      ? '전원 정상 출석'
+      : todayRecs.slice(0, 2).map((r) => `${r.name}(${r.type})`).join(', ') + (todayRecs.length > 2 ? ` 외 ${todayRecs.length - 2}` : '');
+    const evSnippet = upcomingEvs.length === 0 ? '일정 없음' : upcomingEvs[0].title;
+    const tdSnippet = pendingTodos.length === 0 ? '할일 없음' : pendingTodos[0].title;
+
+    const renderMeals = () => {
+      if (!S.cfg.schoolCode) {
+        return `<div class="m-empty">학교가 아직 지정되지 않았습니다. <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="sync" style="margin-left:4px;">학교 지정하기</button></div>`;
+      }
+      if (S.mealStatus === 'loading') {
+        return '<div class="m-empty">나이스(NEIS)에서 오늘 급식을 불러오는 중...</div>';
+      }
+      if (S.mealStatus === 'error') {
+        return '<div class="m-empty">급식 정보를 불러오지 못했습니다. 우측 [↻] 버튼을 눌러 다시 시도해 주세요.</div>';
+      }
+      if (!S.mealsToday || S.mealsToday.length === 0) {
+        return '<div class="m-empty">오늘 등록된 급식이 없습니다. (주말·방학 또는 미등록)</div>';
+      }
+      if (S.mealsToday.length === 1) {
+        const m = S.mealsToday[0];
+        const dishes = String(m.menu || '').split('\n').map((x) => x.trim()).filter(Boolean);
+        return `
+          <div class="m-wrap"><span class="m-pill" style="background:#d1fae5;color:#065f46;">${esc(m.type)}</span>${m.calories ? `<span style="font-size:11.5px;color:#047857;font-weight:700;">${esc(m.calories)}</span>` : ''}</div>
+          <div class="m-meal-grid">
+            ${dishes.map((d) => `<div style="padding:6px 8px;background:#fff;border:1px solid #a7f3d0;border-radius:8px;font-size:11.5px;font-weight:600;color:#064e3b;">${esc(d)}</div>`).join('')}
+          </div>`;
+      }
+      return S.mealsToday.map((m) => `
+        <div style="padding:8px 10px;background:#fff;border:1px solid #a7f3d0;border-radius:10px;font-size:12px;color:#064e3b;">
+          <strong>[${esc(m.type)}]</strong> ${m.calories ? `<span>(${esc(m.calories)})</span>` : ''}<br/>
+          <span style="white-space:pre-line;">${esc(m.menu)}</span>
+        </div>`).join('');
+    };
+
+    return `
+      <div class="m-home-hero">
+        <div style="font-size:11.5px;color:#93c5fd;font-weight:800;">모바일 통합 교무 대시보드 · ${esc(S.cfg.sheetTitle || '스마트 교무실')} (${S.students.length}명)</div>
+        <div style="font-size:17px;font-weight:900;">${esc(formatDateDay(td))}</div>
+        <div class="m-wrap">
+          <button class="m-btn m-btn-sm" id="mh-go-att" style="background:#38bdf8;border-color:#38bdf8;color:#0f172a;font-weight:900;">출결 입력 바로가기 →</button>
+          ${!S.user ? `<button class="m-btn m-btn-sm" id="mh-go-sync" style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.3);color:#fff;">구글 연동/로그인</button>` : ''}
+        </div>
+      </div>
+
+      <div class="m-stat-grid">
+        <div class="m-stat-box" data-mh-tab="attendance" style="cursor:pointer;background:#f0f9ff;border-color:#bae6fd;">
+          <strong>${todayRecs.length}명</strong>
+          <span>출결 변동</span>
+          <div style="font-size:10.5px;color:#0369a1;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(attSnippet)}</div>
+        </div>
+        <div class="m-stat-box" data-mh-tab="schedule" style="cursor:pointer;background:#eef2ff;border-color:#c7d2fe;">
+          <strong>${upcomingEvs.length}건</strong>
+          <span>다가오는 일정</span>
+          <div style="font-size:10.5px;color:#4338ca;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(evSnippet)}</div>
+        </div>
+        <div class="m-stat-box" data-mh-tab="todos" style="cursor:pointer;background:#fffbeb;border-color:#fde68a;">
+          <strong>${pendingTodos.length}건</strong>
+          <span>미완료 할일</span>
+          <div style="font-size:10.5px;color:#92400e;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(tdSnippet)}</div>
+        </div>
+      </div>
+
+      <div class="m-card" style="background:#ecfdf5;border-color:#a7f3d0;">
+        <div class="m-row">
+          <strong style="font-size:14px;color:#065f46;">🍱 오늘의 급식 (${esc(S.cfg.schoolName || '학교 미지정')})</strong>
+          <div class="m-wrap">
+            ${S.cfg.schoolCode ? `<button class="m-btn m-btn-sm" id="mh-meal-ref" style="background:#fff;border-color:#6ee7b7;color:#065f46;">↻</button>` : ''}
+            <button class="m-btn m-btn-sm" data-mh-tab="sync" style="background:#fff;border-color:#6ee7b7;color:#065f46;">학교</button>
+          </div>
+        </div>
+        ${renderMeals()}
+      </div>
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">✅ 오늘의 학급 출결 현황 (${todayRecs.length}명)</strong>
+          <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="attendance">출결 입력</button>
+        </div>
+        ${todayRecs.length === 0
+          ? '<div class="m-empty">오늘 출결 특이사항이 있는 학생이 없습니다.</div>'
+          : todayRecs.map((r) => `
+            <div class="m-student-item has-rec" data-mh-att="${esc(r.studentId || r.name)}" style="cursor:pointer;">
+              <div>
+                <strong>${esc(pad2(r.number))} ${esc(r.name)}</strong>
+                ${r.period ? `<span style="font-size:11.5px;color:#64748b;"> (${esc(r.period)})</span>` : ''}
+                ${r.note ? `<div style="font-size:11px;color:#475569;">${esc(r.note)}</div>` : ''}
+              </div>
+              <span class="m-pill badge-${esc(r.type)}">${esc(r.type)}·${esc(r.reason)}</span>
+            </div>`).join('')}
+      </div>
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">📝 미완료 할일 (${pendingTodos.length}건)</strong>
+          <button class="m-btn m-btn-sm m-btn-soft-amber" data-mh-tab="todos">전체 보기</button>
+        </div>
+        ${pendingTodos.length === 0
+          ? '<div class="m-empty">남아 있는 미완료 할일이 없습니다.</div>'
+          : pendingTodos.slice(0, 5).map((t) => `
+            <div class="m-student-item">
+              <label style="display:flex;align-items:center;gap:8px;flex:1;cursor:pointer;">
+                <input type="checkbox" data-mh-td="${esc(t.id)}" style="width:17px;height:17px;" />
+                <span style="font-weight:700;">${esc(t.title)}</span>
+              </label>
+              ${t.dueDate ? `<span class="m-pill" style="background:#fef3c7;color:#92400e;">${esc(t.dueDate)}</span>` : ''}
+            </div>`).join('')}
+      </div>
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">🗓️ ${esc(ttDayLabel)} 시간표</strong>
+          <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="schedule">전체 일정</button>
+        </div>
+        ${[1, 2, 3, 4, 5, 6, 7].map((p) => {
+          const cell = S.timetable[`${ttDay}_${p}`] || { teacher: '', classSubj: '' };
+          const hasAny = Boolean(cell.teacher || cell.classSubj);
+          return `
+            <div class="m-student-item" style="padding:7px 10px;background:${hasAny ? '#f0f9ff' : '#f8fafc'};">
+              <span class="m-pill" style="background:${hasAny ? '#bae6fd' : '#e2e8f0'};color:${hasAny ? '#0369a1' : '#64748b'};">${p}교시</span>
+              <span style="flex:1;font-size:12.5px;font-weight:${hasAny ? '800' : '600'};color:${hasAny ? '#0f172a' : '#94a3b8'};">
+                ${cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
+                  ? `내 수업: ${esc(cell.teacher)} · 학급: ${esc(cell.classSubj)}`
+                  : esc(cell.teacher || cell.classSubj || '공강 / 미입력')}
+              </span>
+            </div>`;
+        }).join('')}
+      </div>
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">📅 다가오는 일정</strong>
+          <button class="m-btn m-btn-sm m-btn-soft-indigo" data-mh-tab="schedule">캘린더 열기</button>
+        </div>
+        ${upcomingEvs.length === 0
+          ? '<div class="m-empty">다가오는 일정이 없습니다.</div>'
+          : upcomingEvs.slice(0, 6).map((ev) => `
+            <div class="m-student-item" style="padding:7px 10px;">
+              <span style="font-size:11.5px;font-weight:700;color:#475569;white-space:nowrap;">${esc(formatDateDay(ev.date))}</span>
+              <span style="flex:1;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0 6px;">${esc(ev.title)}</span>
+              <span class="m-pill" style="background:#e0e7ff;color:#3730a3;">${esc(ev.tag)}</span>
+            </div>`).join('')}
+      </div>`;
+  }
+
+  function renderAttendanceTab() {
+    const activeRecs = Object.values(S.attMap).filter((r) => r.status !== 'deleted');
+    const dateRecs = activeRecs.filter((r) => r.date === S.selectedDate);
+    const missingRecs = activeRecs.filter((r) => isDocRequired(r) && !r.reportSubmitted);
+    const holdRecs = activeRecs.filter((r) => r.type === '보류');
+
+    const byStudentOnDate = {};
+    for (const r of dateRecs) {
+      byStudentOnDate[r.studentId || r.name] = r;
+    }
+
+    const q = S.attSearch.trim().toLowerCase();
+    const filteredStudents = S.students.filter((st) => {
+      if (q && !st.name.toLowerCase().includes(q) && !String(st.number).includes(q) && !st.studentId.includes(q)) return false;
+      const rec = byStudentOnDate[st.studentId] || byStudentOnDate[st.name];
+      if (S.attFilter === 'today') return Boolean(rec);
+      if (S.attFilter === 'missing') return missingRecs.some((r) => r.studentId === st.studentId || r.name === st.name);
+      if (S.attFilter === 'hold') return holdRecs.some((r) => r.studentId === st.studentId || r.name === st.name);
+      return true;
+    });
+
+    const renderMiniCalendar = () => {
+      if (!S.showCalendar) return '';
+      const yr = Number(S.selectedDate.slice(0, 4));
+      const mo = Number(S.selectedDate.slice(5, 7)) - 1;
+      const firstDow = new Date(yr, mo, 1).getDay();
+      const lastDay = new Date(yr, mo + 1, 0).getDate();
+      const countByDate = {};
+      for (const r of activeRecs) countByDate[r.date] = (countByDate[r.date] || 0) + 1;
+      let cells = '';
+      for (let i = 0; i < firstDow; i++) cells += '<div></div>';
+      for (let d = 1; d <= lastDay; d++) {
+        const iso = `${yr}-${pad2(mo + 1)}-${pad2(d)}`;
+        const cnt = countByDate[iso] || 0;
+        cells += `<button class="m-cal-cell ${iso === S.selectedDate ? 'is-sel' : ''}" data-cal-d="${iso}">
+          <span>${d}</span>
+          ${cnt > 0 ? `<span style="font-size:10px;color:#e11d48;font-weight:800;">${cnt}명</span>` : '<span></span>'}
+        </button>`;
+      }
+      return `
+        <div class="m-card" style="padding:10px;">
+          <div style="font-size:12px;font-weight:800;text-align:center;">${yr}년 ${mo + 1}월 출결 달력</div>
+          <div class="m-cal-grid" style="font-size:10.5px;font-weight:800;color:#64748b;text-align:center;">
+            <span style="color:#e11d48;">일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span style="color:#0284c7;">토</span>
+          </div>
+          <div class="m-cal-grid">${cells}</div>
+        </div>`;
+    };
+
+    return `
+      <div class="m-card">
+        <div class="m-row">
+          <button class="m-btn m-btn-sm" id="att-prev">◀</button>
+          <input type="date" id="att-date" class="m-input" style="max-width:165px;padding:6px 8px;text-align:center;font-weight:800;" value="${esc(S.selectedDate)}" />
+          <button class="m-btn m-btn-sm m-btn-soft-sky" id="att-today">오늘</button>
+          <button class="m-btn m-btn-sm" id="att-next">▶</button>
+          <button class="m-btn m-btn-sm ${S.showCalendar ? 'm-btn-primary' : ''}" id="att-cal-tog">📅</button>
+        </div>
+
+        <div class="m-stat-grid">
+          <div class="m-stat-box"><strong>${dateRecs.length}명</strong><span>선택일 변동</span></div>
+          <div class="m-stat-box"><strong style="color:${missingRecs.length ? '#e11d48' : '#059669'};">${missingRecs.length}건</strong><span>미제출 서류</span></div>
+          <div class="m-stat-box"><strong style="color:${holdRecs.length ? '#d97706' : '#64748b'};">${holdRecs.length}건</strong><span>보류 확인</span></div>
+        </div>
+
+        <div class="m-wrap">
+          <button class="m-btn m-btn-sm ${S.attFilter === 'all' ? 'm-btn-primary' : ''}" data-af="all">전체 (${S.students.length})</button>
+          <button class="m-btn m-btn-sm ${S.attFilter === 'today' ? 'm-btn-primary' : ''}" data-af="today">선택일 변동 (${dateRecs.length})</button>
+          <button class="m-btn m-btn-sm ${S.attFilter === 'missing' ? 'm-btn-rose' : 'm-btn-soft-rose'}" data-af="missing">미제출 (${missingRecs.length})</button>
+          <button class="m-btn m-btn-sm ${S.attFilter === 'hold' ? 'm-btn-soft-amber' : ''}" data-af="hold">보류 (${holdRecs.length})</button>
+        </div>
+        <input id="att-search" class="m-input" placeholder="번호 또는 이름 검색..." value="${esc(S.attSearch)}" />
+      </div>
+
+      ${renderMiniCalendar()}
+
+      ${S.attFilter === 'missing' && missingRecs.length > 0 ? `
+        <div class="m-card" style="border-color:#fecdd3;background:#fff1f2;">
+          <strong style="font-size:13.5px;color:#be123c;">📄 미제출 서류 원터치 완료 처리</strong>
+          ${missingRecs.map((r) => `
+            <div class="m-student-item">
+              <div>
+                <strong>${esc(r.name)}</strong> <span style="font-size:11.5px;color:#64748b;">${esc(r.date)} · ${esc(r.type)}(${esc(r.reason)})</span>
+              </div>
+              <button class="m-btn m-btn-sm m-btn-emerald" data-mark-rep="${esc(r.studentId || r.name)}|${esc(r.date)}">제출 완료 ✓</button>
+            </div>`).join('')}
+        </div>` : ''}
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">학생 출결 입력 · 수정 (${esc(formatDateDay(S.selectedDate))})</strong>
+          <span style="font-size:11px;color:#64748b;">학생을 터치해 입력</span>
+        </div>
+        ${S.students.length === 0
+          ? '<div class="m-empty">불러온 명렬표가 없습니다.<br/>[연동] 탭에서 구글 로그인 후 통합 시트를 선택해 주세요.</div>'
+          : filteredStudents.length === 0
+          ? '<div class="m-empty">해당 조건에 맞는 학생이 없습니다.</div>'
+          : filteredStudents.map((st) => {
+              const rec = byStudentOnDate[st.studentId] || byStudentOnDate[st.name];
+              return `
+                <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(studentKeyOf(st))}" style="cursor:pointer;">
+                  <div style="min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <strong>${esc(pad2(st.number))} ${esc(st.name)}</strong>
+                      ${rec ? `<span class="m-pill badge-${esc(rec.type)}">${esc(rec.type)}·${esc(rec.reason)}${rec.recognitionSubType ? `(${esc(rec.recognitionSubType)})` : ''}</span>` : '<span style="font-size:11.5px;color:#94a3b8;">정상 출석</span>'}
+                      ${rec && isDocRequired(rec) ? `<span class="m-pill" style="background:${rec.reportSubmitted ? '#d1fae5' : '#ffe4e6'};color:${rec.reportSubmitted ? '#065f46' : '#be123c'};">${rec.reportSubmitted ? '서류✓' : '서류미제출'}</span>` : ''}
+                    </div>
+                    ${rec && (rec.period || rec.note) ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">${esc(rec.period)}${rec.note ? ` · ${esc(rec.note)}` : ''}</div>` : ''}
+                  </div>
+                  <div class="m-wrap" style="flex-shrink:0;" onclick="event.stopPropagation()">
+                    ${st.parentPhone ? `<a class="m-btn m-btn-sm" href="tel:${esc(st.parentPhone)}" title="보호자 전화">📞</a>` : ''}
+                    <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(studentKeyOf(st))}">${rec ? '수정' : '입력'}</button>
+                  </div>
+                </div>`;
+            }).join('')}
+      </div>`;
+  }
+
+  function renderTodosTab() {
+    const active = S.todos.filter((t) => t.status !== 'deleted');
+    const pending = active.filter((t) => !t.completed);
+    const done = active.filter((t) => t.completed);
+    const shown = S.todoFilter === 'pending' ? pending : S.todoFilter === 'done' ? done : active;
+
+    return `
+      <div class="m-card">
+        <strong style="font-size:14.5px;">📝 새 할일 추가 (구글 시트 즉시 반영)</strong>
+        <input id="td-title" class="m-input" placeholder="예: 체험학습 신청서 결재, 학부모 상담 전화" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <input type="date" id="td-due" class="m-input" value="${esc(todayStr())}" />
+          <input id="td-st" class="m-input" placeholder="연계 학생 (선택)" />
+        </div>
+        <button class="m-btn m-btn-primary" id="td-add">할일 추가 및 동기화</button>
+      </div>
+
+      <div class="m-card">
+        <div class="m-wrap">
+          <button class="m-btn m-btn-sm ${S.todoFilter === 'pending' ? 'm-btn-primary' : ''}" data-tf="pending">진행중 (${pending.length})</button>
+          <button class="m-btn m-btn-sm ${S.todoFilter === 'done' ? 'm-btn-emerald' : ''}" data-tf="done">완료 (${done.length})</button>
+          <button class="m-btn m-btn-sm ${S.todoFilter === 'all' ? 'm-btn-soft-indigo' : ''}" data-tf="all">전체 (${active.length})</button>
+        </div>
+        ${shown.length === 0
+          ? '<div class="m-empty">표시할 할일이 없습니다.</div>'
+          : shown.map((td) => `
+            <div class="m-student-item">
+              <label style="display:flex;align-items:center;gap:8px;flex:1;cursor:pointer;">
+                <input type="checkbox" data-td-tog="${esc(td.id)}" ${td.completed ? 'checked' : ''} style="width:18px;height:18px;" />
+                <div>
+                  <div style="font-weight:800;${td.completed ? 'text-decoration:line-through;color:#94a3b8;' : ''}">${esc(td.title)}</div>
+                  <div style="font-size:11px;color:#64748b;">
+                    ${td.dueDate ? `마감 ${esc(td.dueDate)}` : ''} ${td.studentName ? `· ${esc(td.studentName)}` : ''}
+                  </div>
+                </div>
+              </label>
+              <button class="m-btn m-btn-sm m-btn-soft-rose" data-td-del="${esc(td.id)}">삭제</button>
+            </div>`).join('')}
+      </div>`;
+  }
+
+  function renderCounselingTab() {
+    const q = S.cnSearch.trim().toLowerCase();
+    const filtered = S.students.filter((s) => !q || s.name.toLowerCase().includes(q) || String(s.number).includes(q));
+    if (!S.cnStudentKey && filtered.length > 0) S.cnStudentKey = studentKeyOf(filtered[0]);
+    const picked = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey) || filtered[0] || null;
+    const recs = picked
+      ? S.counseling.filter((c) => c.status !== 'deleted' && (c.studentId === picked.studentId || c.name === picked.name))
+      : [];
+
+    return `
+      <div class="m-card">
+        <strong style="font-size:14.5px;">💬 학생 상담 일지 · 비상연락처</strong>
+        <input id="cn-search" class="m-input" placeholder="학생 이름/번호 필터..." value="${esc(S.cnSearch)}" />
+        <select id="cn-pick" class="m-select">
+          ${filtered.length === 0
+            ? '<option value="">불러온 학생 없음</option>'
+            : filtered.map((s) => `<option value="${esc(studentKeyOf(s))}" ${studentKeyOf(s) === (picked ? studentKeyOf(picked) : '') ? 'selected' : ''}>${esc(pad2(s.number))}번 ${esc(s.name)} (${esc(s.studentId)})</option>`).join('')}
+        </select>
+        ${picked ? `
+          <div class="m-wrap">
+            ${picked.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(picked.parentPhone)}">📞 보호자 ${esc(picked.parentPhone)}</a>
+              <a class="m-btn m-btn-sm m-btn-soft-indigo" href="sms:${esc(picked.parentPhone)}">✉️ 보호자 문자</a>` : ''}
+            ${picked.studentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-emerald" href="tel:${esc(picked.studentPhone)}">📞 학생 ${esc(picked.studentPhone)}</a>` : ''}
+          </div>` : ''}
+      </div>
+
+      ${picked ? `
+        <div class="m-card">
+          <strong style="font-size:13.5px;">+ ${esc(picked.name)} 학생 상담 기록 추가</strong>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <input type="date" id="cn-date" class="m-input" value="${esc(todayStr())}" />
+            <select id="cn-cat" class="m-select">${CN_CATS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
+          </div>
+          <textarea id="cn-text" class="m-textarea" rows="3" placeholder="상담 내용이나 학부모 통화 요지를 입력하세요..."></textarea>
+          <input id="cn-follow" class="m-input" placeholder="후속 조치 (선택)" />
+          <button class="m-btn m-btn-primary" id="cn-add">상담 기록 저장 및 동기화</button>
+        </div>
+
+        <div class="m-card">
+          <strong style="font-size:13.5px;">누적 상담 내역 (${recs.length}건)</strong>
+          ${recs.length === 0
+            ? '<div class="m-empty">등록된 상담 기록이 없습니다.</div>'
+            : recs.map((r) => `
+              <div class="m-student-item" style="align-items:flex-start;">
+                <div style="flex:1;">
+                  <div class="m-wrap" style="margin-bottom:4px;">
+                    <span class="m-pill">${esc(r.date)}</span>
+                    <span class="m-pill" style="background:#e0f2fe;color:#0369a1;">${esc(r.category)}</span>
+                  </div>
+                  <div style="font-size:13px;white-space:pre-line;">${esc(r.content)}</div>
+                  ${r.followUp ? `<div style="font-size:11.5px;color:#047857;margin-top:3px;">후속: ${esc(r.followUp)}</div>` : ''}
+                </div>
+                <button class="m-btn m-btn-sm m-btn-soft-rose" data-cn-del="${esc(r.id)}">삭제</button>
+              </div>`).join('')}
+        </div>` : ''}`;
+  }
+
+  function renderScheduleTab() {
+    const days = ['월', '화', '수', '목', '금'];
+    const periods = [1, 2, 3, 4, 5, 6, 7];
+
+    return `
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14.5px;">🗓️ 요일별 시간표</strong>
+          <div class="m-wrap">
+            ${days.map((d) => `<button class="m-btn m-btn-sm ${S.ttDay === d ? 'm-btn-primary' : ''}" data-ttd="${d}">${d}</button>`).join('')}
+          </div>
+        </div>
+        ${periods.map((p) => {
+          const cell = S.timetable[`${S.ttDay}_${p}`] || { teacher: '', classSubj: '' };
+          const hasAny = Boolean(cell.teacher || cell.classSubj);
+          return `
+            <div class="m-student-item" style="background:${hasAny ? '#f0f9ff' : '#f8fafc'};">
+              <span class="m-pill" style="background:${hasAny ? '#bae6fd' : '#e2e8f0'};color:${hasAny ? '#0369a1' : '#64748b'};">${p}교시</span>
+              <div style="flex:1;font-weight:${hasAny ? '800' : '600'};color:${hasAny ? '#0f172a' : '#94a3b8'};">
+                ${cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
+                  ? `내 수업: ${esc(cell.teacher)} · 학급: ${esc(cell.classSubj)}`
+                  : esc(cell.teacher || cell.classSubj || '공강 / 미입력')}
+              </div>
+            </div>`;
+        }).join('')}
+      </div>
+
+      <div class="m-card">
+        <strong style="font-size:14.5px;">📅 구글 캘린더 일정 (${S.calendarEvents.length}건)</strong>
+        <div style="display:grid;grid-template-columns:130px 1fr auto;gap:6px;">
+          <input type="date" id="cal-ev-date" class="m-input" style="padding:7px;" value="${esc(todayStr())}" />
+          <input id="cal-ev-title" class="m-input" style="padding:7px;" placeholder="새 구글 일정 제목" />
+          <button class="m-btn m-btn-primary m-btn-sm" id="cal-ev-add">추가</button>
+        </div>
+        ${S.calendarEvents.length === 0
+          ? '<div class="m-empty">예정된 구글 캘린더 일정이 없습니다.</div>'
+          : S.calendarEvents.slice(0, 12).map((ev) => `
+            <div class="m-student-item">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.title)}</div>
+                <div style="font-size:11.5px;color:#64748b;">${esc(formatDateDay(ev.date))} · ${esc(ev.time)}</div>
+              </div>
+              <button class="m-btn m-btn-sm m-btn-soft-rose" data-cal-del="${esc(ev.id)}">삭제</button>
+            </div>`).join('')}
+      </div>
+
+      ${S.lessons.length > 0 ? `
+        <div class="m-card">
+          <strong style="font-size:14px;">📚 수업 자료실 링크 (${S.lessons.length}건)</strong>
+          ${S.lessons.slice(0, 10).map((it) => `
+            <div class="m-student-item">
+              <div style="min-width:0;flex:1;">
+                <span class="m-pill">${esc(it[0] || '공통')}</span> <strong>${esc(it[1] || '')}</strong>
+              </div>
+              ${it[2] ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="${esc(it[2])}" target="_blank" rel="noopener">열기 ↗</a>` : ''}
+            </div>`).join('')}
+        </div>` : ''}`;
+  }
+
+  function renderSyncTab() {
+    const signedIn = Boolean(S.user);
+    const hasBothCfg = Boolean(S.cfg.clientId && S.cfg.sheetId);
+    const inputType = S.showSecrets ? 'text' : 'password';
+    return `
+      <div class="m-card" style="background:#f0f9ff;border-color:#bae6fd;">
+        <strong style="font-size:15px;color:#0369a1;">☁️ 구글 계정 · 통합 시트 양방향 연동</strong>
+        <div style="font-size:12px;color:#0c4a6e;line-height:1.55;">
+          이 모바일 웹앱은 서버·비밀키 없이 브라우저에서 선생님의 <strong>Google 통합 시트</strong>와 <strong>Google 캘린더</strong>만 직접 읽고 씁니다.
+          PC에서 <strong>[양방향 시트 동기화]</strong>를 누르면 모바일에서 입력한 출결·할일·상담이 그대로 합쳐집니다.
+        </div>
+        <div class="m-wrap">
+          ${signedIn
+            ? `<span class="m-pill" style="background:#d1fae5;color:#065f46;">✓ ${esc(S.user.name || S.user.email)} (${esc(S.user.email || '')})</span>
+               <button class="m-btn m-btn-sm m-btn-primary" id="sy-refresh">지금 동기화 ↻</button>
+               <button class="m-btn m-btn-sm m-btn-soft-rose" id="sy-logout">로그아웃</button>`
+            : `<button class="m-btn m-btn-primary" id="sy-login">☁️ Google 계정 로그인</button>
+               <button class="m-btn m-btn-soft-indigo" id="sy-demo">미리보기 체험 (샘플)</button>`}
+        </div>
+        ${S.authError ? `
+          <div style="padding:10px;border-radius:10px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;font-size:12px;line-height:1.55;">
+            <strong>구글 로그인 안내:</strong> ${esc(S.authError)}<br/>
+            <div class="m-wrap" style="margin-top:6px;">
+              <code style="background:#fff;padding:2px 6px;border-radius:6px;border:1px solid #fecdd3;color:#0f172a;">${esc(window.location.origin)}</code>
+              <button class="m-btn m-btn-sm" id="sy-copy-origin">원본 주소 복사</button>
+            </div>
+          </div>` : ''}
+      </div>
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">🔐 연동 설정 (${hasBothCfg ? '등록 완료 · 화면 가림' : '최초 1회 입력'})</strong>
+          ${hasBothCfg ? `<span class="m-pill" style="background:#d1fae5;color:#065f46;">자동 연동됨</span>` : `<span class="m-pill" style="background:#fef3c7;color:#92400e;">설정 필요</span>`}
+        </div>
+        ${S.cfg.sheetId ? `<div style="font-size:12px;color:#047857;">연결 시트: <strong>${esc(S.cfg.sheetTitle || '통합 구글 시트')}</strong> · <a href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(S.cfg.sheetId)}/edit" target="_blank" rel="noopener">구글 시트 열기 ↗</a></div>` : ''}
+        <details ${!hasBothCfg ? 'open' : ''}>
+          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#475569;padding:4px 0;">
+            ${hasBothCfg ? '연동 ID 직접 보기 · 수정하기 (보안상 기본 숨김)' : 'Client ID · 통합 시트 ID 입력'}
+          </summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <div style="font-size:11.5px;color:#64748b;line-height:1.5;">
+              • Client ID는 구글 로그인 창을 여는 공개 식별자이며 <code>Client Secret</code>은 저장하지 않습니다. 화면 캡처 노출 방지를 위해 기본 가림 처리됩니다.
+            </div>
+            <label style="font-size:11.5px;font-weight:800;">Google OAuth Client ID</label>
+            <input id="sy-cid" type="${inputType}" autocomplete="off" class="m-input" placeholder="xxxx.apps.googleusercontent.com" value="${esc(S.cfg.clientId)}" />
+            <label style="font-size:11.5px;font-weight:800;">통합 Google 시트 ID (또는 URL)</label>
+            <input id="sy-sid" type="${inputType}" autocomplete="off" class="m-input" placeholder="구글 시트 URL 또는 ID 붙여넣기" value="${esc(S.cfg.sheetId)}" />
+            <div class="m-wrap">
+              <button type="button" class="m-btn m-btn-sm" id="sy-toggle-vis">${S.showSecrets ? '🙈 숨기기' : '👁️ 내용 보기'}</button>
+              <button type="button" class="m-btn m-btn-emerald" id="sy-save-cfg" style="flex:1;">연동 설정 저장</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      ${signedIn && !S.demoMode ? `
+        <div class="m-card">
+          <div class="m-row">
+            <strong style="font-size:14px;">내 드라이브 통합 시트 목록</strong>
+            <button class="m-btn m-btn-sm m-btn-soft-sky" id="sy-list-drive">목록 불러오기</button>
+          </div>
+          ${S.driveSheets.length === 0
+            ? '<div class="m-empty">[목록 불러오기]를 누르면 내 드라이브의 구글 시트 목록이 표시됩니다.</div>'
+            : S.driveSheets.map((f) => `
+              <div class="m-student-item">
+                <div style="min-width:0;flex:1;">
+                  <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">📊 ${esc(f.name)}</strong>
+                  <span style="font-size:11px;color:#64748b;">${esc((f.modifiedTime || '').slice(0, 10))}</span>
+                </div>
+                <button class="m-btn m-btn-sm ${S.cfg.sheetId === f.id ? 'm-btn-emerald' : 'm-btn-soft-sky'}" data-pick-sheet="${esc(f.id)}" data-pick-title="${esc(f.name)}">${S.cfg.sheetId === f.id ? '선택됨' : '선택'}</button>
+              </div>`).join('')}
+        </div>` : ''}
+
+      <div class="m-card">
+        <div class="m-row">
+          <strong style="font-size:14px;">🍱 급식 학교 지정 (나이스 연동)</strong>
+          ${S.cfg.schoolCode ? `<span class="m-pill" style="background:#d1fae5;color:#065f46;">${esc(S.cfg.schoolName || S.cfg.schoolCode)}</span>` : '<span class="m-pill" style="background:#fef3c7;color:#92400e;">미지정</span>'}
+        </div>
+        <div style="font-size:11.5px;color:#64748b;line-height:1.5;">
+          학교를 검색해 선택하면 홈 대시보드에 <strong>오늘의 급식</strong>이 바로 표시됩니다. (PC에서 양방향 시트 동기화를 실행해도 자동 반영됩니다.)
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input id="sy-sch-q" class="m-input" placeholder="학교명 입력 (예: 충무고)" value="${esc(S.schoolSearchQuery || S.cfg.schoolName)}" />
+          <button class="m-btn m-btn-primary m-btn-sm" id="sy-sch-go" ${S.schoolSearching ? 'disabled' : ''}>${S.schoolSearching ? '검색중' : '검색'}</button>
+        </div>
+        ${S.schoolResults.length > 0 ? `
+          <div style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;">
+            ${S.schoolResults.map((sc, idx) => `
+              <div class="m-student-item" style="padding:7px 9px;">
+                <div style="min-width:0;flex:1;">
+                  <strong style="font-size:13px;">${esc(sc.schoolName)}</strong>
+                  <div style="font-size:11px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(sc.office)} · ${esc(sc.address)}</div>
+                </div>
+                <button class="m-btn m-btn-sm ${S.cfg.schoolCode === sc.schoolCode ? 'm-btn-emerald' : 'm-btn-soft-sky'}" data-pick-school="${idx}">${S.cfg.schoolCode === sc.schoolCode ? '지정됨' : '선택'}</button>
+              </div>`).join('')}
+          </div>` : ''}
+      </div>
+
+      <div class="m-card">
+        <strong style="font-size:14px;">📱 스마트폰 앱처럼 쓰기 (홈 화면에 추가)</strong>
+        <div style="font-size:12px;color:#475569;line-height:1.6;">
+          • <strong>안드로이드 (Chrome)</strong>: 우측 상단 <code>⋮</code> → <strong>홈 화면에 추가</strong><br/>
+          • <strong>아이폰 (Safari)</strong>: 하단 <strong>공유(↑)</strong> → <strong>홈 화면에 추가</strong><br/>
+          • <strong>Google Cloud 필수 설정</strong>: OAuth 클라이언트 → <code>승인된 자바스크립트 원본</code>에 현재 주소(<code>${esc(window.location.origin)}</code>)를 추가해 주세요.
+        </div>
+      </div>`;
+  }
+
+  // ==================== Main Render & Event Wiring ====================
+
+  function render() {
+    const signedIn = Boolean(S.user);
+    const body =
+      S.activeTab === 'home' ? renderHomeTab() :
+      S.activeTab === 'attendance' ? renderAttendanceTab() :
+      S.activeTab === 'todos' ? renderTodosTab() :
+      S.activeTab === 'counseling' ? renderCounselingTab() :
+      S.activeTab === 'schedule' ? renderScheduleTab() :
+      renderSyncTab();
+
+    root.innerHTML = `
+      <div class="m-shell">
+        <header class="m-topbar">
+          <div class="m-brand">
+            <span style="font-size:20px;">🏫</span>
+            <div style="min-width:0;">
+              <div class="m-brand-title">스마트 교무실 모바일 ${S.demoMode ? '<span class="m-pill" style="background:#fef3c7;color:#92400e;">체험</span>' : ''}</div>
+              <div class="m-brand-sub">${signedIn ? `${esc(S.cfg.sheetTitle || '시트 미선택')} · ${S.lastSyncAt ? `동기화 ${esc(S.lastSyncAt)}` : '대기'}` : '구글 시트 양방향 연동'}</div>
+            </div>
+          </div>
+          <button class="m-btn m-btn-sm ${signedIn ? 'm-btn-soft-sky' : 'm-btn-primary'}" id="top-sync-btn" ${S.busy ? 'disabled' : ''}>
+            ${S.busy ? '동기화중...' : signedIn ? '↻ 동기화' : '구글 로그인'}
+          </button>
+        </header>
+
+        <main class="m-main">${body}</main>
+
+        <nav class="m-tabs-bar">
+          <div class="m-tabs-inner">
+            ${[
+              ['home', '🏠', '홈'],
+              ['attendance', '✅', '출결'],
+              ['todos', '📝', '할일'],
+              ['counseling', '💬', '상담'],
+              ['schedule', '🗓️', '일정'],
+              ['sync', '⚙️', '연동'],
+            ].map(([id, ic, lbl]) => `
+              <button class="m-tab-btn ${S.activeTab === id ? 'is-active' : ''}" data-mtab="${id}">
+                <span class="ic">${ic}</span>
+                <span>${lbl}</span>
+              </button>`).join('')}
+          </div>
+        </nav>
+      </div>`;
+
+    root.querySelectorAll('[data-mtab]').forEach((b) => {
+      b.onclick = () => { S.activeTab = b.dataset.mtab; render(); window.scrollTo(0, 0); };
+    });
+
+    root.querySelector('#top-sync-btn').onclick = async () => {
+      if (!signedIn) {
+        if (!S.cfg.clientId) {
+          S.activeTab = 'sync';
+          render();
+          showToast('먼저 Google OAuth Client ID를 입력하세요.', 'error');
+          return;
+        }
+        await handleGoogleLogin();
+      } else {
+        await syncAllFromGoogle(false);
+      }
+    };
+
+    bindTabEvents();
+  }
+
+  async function handleGoogleLogin() {
+    S.demoMode = false;
+    S.authError = '';
+    const cidInput = root.querySelector('#sy-cid');
+    const sidInput = root.querySelector('#sy-sid');
+    if (cidInput && cidInput.value.trim()) {
+      S.cfg.clientId = cidInput.value.trim();
+      saveCfg(S.cfg);
+    }
+    if (sidInput && sidInput.value.trim()) {
+      S.cfg.sheetId = extractSheetId(sidInput.value.trim());
+      saveCfg(S.cfg);
+    }
+    try {
+      await ensureSignedIn();
+      await fetchUserInfo();
+      await fetchDriveSpreadsheets();
+      if (S.cfg.sheetId) {
+        S.activeTab = 'home';
+        await syncAllFromGoogle(false);
+        fetchTodayMeals();
+      } else {
+        showToast('로그인 완료! 통합 구글 시트를 선택하세요.', 'success');
+        S.activeTab = 'sync';
+        render();
+      }
+    } catch (err) {
+      S.authError = err.message;
+      showToast(err.message, 'error');
+      S.activeTab = 'sync';
+      render();
+    }
+  }
+
+  function bindTabEvents() {
+    if (S.activeTab === 'home') {
+      const goAtt = root.querySelector('#mh-go-att');
+      if (goAtt) goAtt.onclick = () => { S.activeTab = 'attendance'; render(); window.scrollTo(0, 0); };
+      const goSync = root.querySelector('#mh-go-sync');
+      if (goSync) goSync.onclick = () => { S.activeTab = 'sync'; render(); window.scrollTo(0, 0); };
+      const mealRef = root.querySelector('#mh-meal-ref');
+      if (mealRef) mealRef.onclick = () => { fetchTodayMeals(true); showToast('급식을 다시 불러옵니다.', 'info'); };
+      root.querySelectorAll('[data-mh-tab]').forEach((b) => {
+        b.onclick = () => { S.activeTab = b.dataset.mhTab; render(); window.scrollTo(0, 0); };
+      });
+      root.querySelectorAll('[data-mh-att]').forEach((el) => {
+        el.onclick = () => {
+          const st = S.students.find((s) => s.studentId === el.dataset.mhAtt || s.name === el.dataset.mhAtt || studentKeyOf(s) === el.dataset.mhAtt);
+          if (st) openAttendanceEditor(st, todayStr());
+        };
+      });
+      root.querySelectorAll('[data-mh-td]').forEach((chk) => {
+        chk.onchange = async () => {
+          const tid = chk.dataset.mhTd;
+          try {
+            await saveTodoMutation((list) => {
+              const target = list.find((t) => t.id === tid);
+              if (target) { target.completed = chk.checked; target.updatedAt = utcNowIso(); }
+            });
+            showToast('할일을 완료 처리하고 시트에 반영했습니다.', 'success');
+          } catch (err) { showToast(err.message, 'error'); render(); }
+        };
+      });
+    } else if (S.activeTab === 'attendance') {
+      root.querySelector('#att-prev').onclick = () => { S.selectedDate = shiftDate(S.selectedDate, -1); render(); };
+      root.querySelector('#att-next').onclick = () => { S.selectedDate = shiftDate(S.selectedDate, 1); render(); };
+      root.querySelector('#att-today').onclick = () => { S.selectedDate = todayStr(); render(); };
+      root.querySelector('#att-date').onchange = (e) => { if (e.target.value) { S.selectedDate = e.target.value; render(); } };
+      root.querySelector('#att-cal-tog').onclick = () => { S.showCalendar = !S.showCalendar; render(); };
+      root.querySelectorAll('[data-cal-d]').forEach((b) => {
+        b.onclick = () => { S.selectedDate = b.dataset.calD; render(); };
+      });
+      root.querySelectorAll('[data-af]').forEach((b) => {
+        b.onclick = () => { S.attFilter = b.dataset.af; render(); };
+      });
+      const srch = root.querySelector('#att-search');
+      srch.oninput = (e) => { S.attSearch = e.target.value; render(); const el2 = root.querySelector('#att-search'); if (el2) { el2.focus(); el2.setSelectionRange(el2.value.length, el2.value.length); } };
+      root.querySelectorAll('[data-open-st]').forEach((el) => {
+        el.onclick = () => {
+          const st = S.students.find((s) => studentKeyOf(s) === el.dataset.openSt);
+          if (st) openAttendanceEditor(st, S.selectedDate);
+        };
+      });
+      root.querySelectorAll('[data-mark-rep]').forEach((b) => {
+        b.onclick = async () => {
+          const [stId, dt] = b.dataset.markRep.split('|');
+          const st = S.students.find((s) => s.studentId === stId || s.name === stId);
+          const rec = S.attMap[`${studentKeyOf(st)}|${dt}`];
+          if (!st || !rec) return;
+          try {
+            b.disabled = true;
+            await saveAttendanceMutation(st, dt, { ...rec, reportSubmitted: true });
+            showToast(`${st.name} 서류 제출 완료 처리됨`, 'success');
+          } catch (err) {
+            showToast(err.message, 'error');
+            b.disabled = false;
+          }
+        };
+      });
+    } else if (S.activeTab === 'todos') {
+      root.querySelectorAll('[data-tf]').forEach((b) => { b.onclick = () => { S.todoFilter = b.dataset.tf; render(); }; });
+      root.querySelector('#td-add').onclick = async () => {
+        const title = root.querySelector('#td-title').value.trim();
+        const dueDate = root.querySelector('#td-due').value;
+        const studentName = root.querySelector('#td-st').value.trim();
+        if (!title) { showToast('할일 제목을 입력하세요.', 'error'); return; }
+        try {
+          await saveTodoMutation((list) => {
+            list.unshift({ id: `m_td_${Date.now()}`, title, dueDate, completed: false, studentName, updatedAt: utcNowIso(), status: 'active' });
+          });
+          showToast('할일을 추가하고 시트에 동기화했습니다.', 'success');
+        } catch (err) { showToast(err.message, 'error'); }
+      };
+      root.querySelectorAll('[data-td-tog]').forEach((chk) => {
+        chk.onchange = async () => {
+          const tid = chk.dataset.tdTog;
+          try {
+            await saveTodoMutation((list) => {
+              const target = list.find((t) => t.id === tid);
+              if (target) { target.completed = chk.checked; target.updatedAt = utcNowIso(); }
+            });
+            showToast('할일 상태를 시트에 반영했습니다.', 'success');
+          } catch (err) { showToast(err.message, 'error'); render(); }
+        };
+      });
+      root.querySelectorAll('[data-td-del]').forEach((b) => {
+        b.onclick = async () => {
+          const tid = b.dataset.tdDel;
+          try {
+            await saveTodoMutation((list) => {
+              const target = list.find((t) => t.id === tid);
+              if (target) { target.status = 'deleted'; target.updatedAt = utcNowIso(); }
+            });
+            showToast('할일을 삭제했습니다.', 'info');
+          } catch (err) { showToast(err.message, 'error'); }
+        };
+      });
+    } else if (S.activeTab === 'counseling') {
+      const sr = root.querySelector('#cn-search');
+      sr.oninput = (e) => { S.cnSearch = e.target.value; render(); const el2 = root.querySelector('#cn-search'); if (el2) { el2.focus(); el2.setSelectionRange(el2.value.length, el2.value.length); } };
+      root.querySelector('#cn-pick').onchange = (e) => { S.cnStudentKey = e.target.value; render(); };
+      const addBtn = root.querySelector('#cn-add');
+      if (addBtn) {
+        addBtn.onclick = async () => {
+          const st = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey);
+          const content = root.querySelector('#cn-text').value.trim();
+          if (!st || !content) { showToast('상담 내용을 입력하세요.', 'error'); return; }
+          const entry = {
+            id: `cn_m_${Date.now()}`,
+            date: root.querySelector('#cn-date').value || todayStr(),
+            studentId: st.studentId,
+            name: st.name,
+            category: root.querySelector('#cn-cat').value,
+            content,
+            followUp: root.querySelector('#cn-follow').value.trim(),
+            updatedAt: utcNowIso(),
+            status: 'active',
+          };
+          try {
+            await saveCounselingMutation((list) => list.unshift(entry));
+            showToast('상담 기록을 시트에 저장했습니다.', 'success');
+          } catch (err) { showToast(err.message, 'error'); }
+        };
+      }
+      root.querySelectorAll('[data-cn-del]').forEach((b) => {
+        b.onclick = async () => {
+          const rid = b.dataset.cnDel;
+          try {
+            await saveCounselingMutation((list) => {
+              const target = list.find((c) => c.id === rid);
+              if (target) { target.status = 'deleted'; target.updatedAt = utcNowIso(); }
+            });
+            showToast('상담 기록을 삭제했습니다.', 'info');
+          } catch (err) { showToast(err.message, 'error'); }
+        };
+      });
+    } else if (S.activeTab === 'schedule') {
+      root.querySelectorAll('[data-ttd]').forEach((b) => { b.onclick = () => { S.ttDay = b.dataset.ttd; render(); }; });
+      root.querySelector('#cal-ev-add').onclick = async () => {
+        const date = root.querySelector('#cal-ev-date').value;
+        const title = root.querySelector('#cal-ev-title').value.trim();
+        if (!date || !title) { showToast('날짜와 일정 제목을 입력하세요.', 'error'); return; }
+        if (S.demoMode) {
+          S.calendarEvents.unshift({ id: `demo_${Date.now()}`, title, date, time: '종일' });
+          render();
+          showToast('체험 일정이 추가되었습니다.', 'success');
+          return;
+        }
+        try {
+          const endDate = shiftDate(date, 1);
+          await gFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+            method: 'POST',
+            body: JSON.stringify({ summary: title, start: { date }, end: { date: endDate } }),
+          });
+          showToast('구글 캘린더에 일정을 등록했습니다.', 'success');
+          await syncAllFromGoogle(true);
+        } catch (err) { showToast(err.message, 'error'); }
+      };
+      root.querySelectorAll('[data-cal-del]').forEach((b) => {
+        b.onclick = async () => {
+          const id = b.dataset.calDel;
+          if (!confirm('이 구글 캘린더 일정을 삭제할까요?')) return;
+          if (S.demoMode) {
+            S.calendarEvents = S.calendarEvents.filter((e) => e.id !== id);
+            render();
+            return;
+          }
+          try {
+            await gFetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            showToast('캘린더 일정을 삭제했습니다.', 'info');
+            await syncAllFromGoogle(true);
+          } catch (err) { showToast(err.message, 'error'); }
+        };
+      });
+    } else if (S.activeTab === 'sync') {
+      const loginBtn = root.querySelector('#sy-login');
+      if (loginBtn) loginBtn.onclick = handleGoogleLogin;
+      const demoBtn = root.querySelector('#sy-demo');
+      if (demoBtn) demoBtn.onclick = enableDemoMode;
+      const refBtn = root.querySelector('#sy-refresh');
+      if (refBtn) refBtn.onclick = () => syncAllFromGoogle(false);
+      const outBtn = root.querySelector('#sy-logout');
+      if (outBtn) outBtn.onclick = () => {
+        if (S.accessToken && window.google?.accounts?.oauth2) {
+          try { window.google.accounts.oauth2.revoke(S.accessToken); } catch {}
+        }
+        S.accessToken = '';
+        S.user = null;
+        S.demoMode = false;
+        S.students = [];
+        S.attMap = {};
+        showToast('로그아웃했습니다.', 'info');
+        render();
+      };
+      const copyOri = root.querySelector('#sy-copy-origin');
+      if (copyOri) copyOri.onclick = async () => {
+        try { await navigator.clipboard.writeText(window.location.origin); showToast('원본 주소를 복사했습니다.', 'success'); }
+        catch { showToast(window.location.origin, 'info'); }
+      };
+      const visBtn = root.querySelector('#sy-toggle-vis');
+      if (visBtn) visBtn.onclick = () => { S.showSecrets = !S.showSecrets; render(); };
+      const saveCfgBtn = root.querySelector('#sy-save-cfg');
+      if (saveCfgBtn) saveCfgBtn.onclick = () => {
+        S.cfg.clientId = root.querySelector('#sy-cid').value.trim();
+        S.cfg.sheetId = extractSheetId(root.querySelector('#sy-sid').value.trim());
+        saveCfg(S.cfg);
+        showToast('연동 설정을 이 기기에 저장했습니다.', 'success');
+        render();
+      };
+      const listBtn = root.querySelector('#sy-list-drive');
+      if (listBtn) listBtn.onclick = async () => {
+        try { await fetchDriveSpreadsheets(); render(); } catch (err) { showToast(err.message, 'error'); }
+      };
+      root.querySelectorAll('[data-pick-sheet]').forEach((b) => {
+        b.onclick = async () => {
+          S.cfg.sheetId = b.dataset.pickSheet;
+          S.cfg.sheetTitle = b.dataset.pickTitle;
+          saveCfg(S.cfg);
+          await syncAllFromGoogle(false);
+        };
+      });
+      const schInput = root.querySelector('#sy-sch-q');
+      const schBtn = root.querySelector('#sy-sch-go');
+      if (schBtn && schInput) {
+        schBtn.onclick = () => searchSchoolsNeis(schInput.value);
+        schInput.onkeydown = (e) => { if (e.key === 'Enter') searchSchoolsNeis(schInput.value); };
+      }
+      root.querySelectorAll('[data-pick-school]').forEach((b) => {
+        b.onclick = () => {
+          const picked = S.schoolResults[Number(b.dataset.pickSchool)];
+          if (!picked) return;
+          S.cfg.atptCode = picked.atptCode;
+          S.cfg.schoolCode = picked.schoolCode;
+          S.cfg.schoolName = picked.schoolName;
+          saveCfg(S.cfg);
+          S.mealsLoadedDate = '';
+          showToast(`${picked.schoolName} 급식이 연동되었습니다.`, 'success');
+          fetchTodayMeals(true);
+          render();
+        };
+      });
+    }
+  }
+
+  // Initial route: bootstrap public config quietly when previewing on localhost
+  async function bootstrap() {
+    if (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
+      try {
+        const res = await fetch('/api/mobile/bootstrap');
+        if (res.ok) {
+          const data = await res.json();
+          if (data.clientId && !S.cfg.clientId) S.cfg.clientId = data.clientId;
+          if (data.sheetId && !S.cfg.sheetId) S.cfg.sheetId = data.sheetId;
+          if (data.sheetTitle && !S.cfg.sheetTitle) S.cfg.sheetTitle = data.sheetTitle;
+          if (data.atptCode && data.schoolCode) {
+            S.cfg.atptCode = data.atptCode;
+            S.cfg.schoolCode = data.schoolCode;
+            if (data.schoolName) S.cfg.schoolName = data.schoolName;
+          }
+          saveCfg(S.cfg);
+        }
+      } catch {}
+    }
+    if (!S.cfg.clientId || !S.cfg.sheetId) {
+      S.activeTab = 'sync';
+    } else {
+      S.activeTab = 'home';
+    }
+    fetchTodayMeals(true);
+    render();
+  }
+  bootstrap();
+})();
