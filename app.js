@@ -1531,14 +1531,16 @@
     }
   }
 
-  async function fetchNeisSchoolSchedule(force = false) {
+  async function fetchNeisSchoolSchedule(force = false, fromIso = todayStr()) {
     if (S.demoMode || !S.cfg.atptCode || !S.cfg.schoolCode) return;
-    const now = new Date();
-    const schoolYear = now.getMonth() + 1 <= 2 ? now.getFullYear() - 1 : now.getFullYear();
-    const sKey = `${S.cfg.atptCode}|${S.cfg.schoolCode}|${schoolYear}`;
+    const baseIso = String(fromIso || todayStr()).slice(0, 10);
+    const toIso = shiftDate(baseIso, 365);
+    const sKey = `${S.cfg.atptCode}|${S.cfg.schoolCode}|${baseIso.slice(0, 7)}`;
     if (!force && S.neisSchedSchoolKey === sKey && S.neisSchoolEvents.length > 0) return;
     try {
-      const url = `https://open.neis.go.kr/hub/SchoolSchedule?Type=json&pIndex=1&pSize=300&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&AA_FROM_YMD=${schoolYear}0301&AA_TO_YMD=${schoolYear + 1}0228`;
+      const fromYmd = baseIso.replace(/-/g, '');
+      const toYmd = toIso.replace(/-/g, '');
+      const url = `https://open.neis.go.kr/hub/SchoolSchedule?Type=json&pIndex=1&pSize=300&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&AA_FROM_YMD=${fromYmd}&AA_TO_YMD=${toYmd}`;
       const res = await fetch(url);
       if (!res.ok) return;
       const data = await res.json();
@@ -1554,7 +1556,12 @@
           source: 'neis',
         });
       }
-      S.neisSchoolEvents = parsed;
+      // Merge with existing cached NEIS events so switching months accumulates cleanly
+      const merged = new Map();
+      for (const ev of [...(S.neisSchoolEvents || []), ...parsed]) {
+        merged.set(`${ev.date}|${normalizeEventKey(ev.title)}`, ev);
+      }
+      S.neisSchoolEvents = Array.from(merged.values());
       S.neisSchedSchoolKey = sKey;
       saveDataCache();
       if (S.activeTab === 'home' || S.activeTab === 'schedule') render();
@@ -3131,6 +3138,7 @@
         const dt = new Date(Number(cur.slice(0, 4)), Number(cur.slice(5, 7)) - 1 + delta, 1);
         S.schedMonth = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}`;
         S.schedSelectedDate = '';
+        fetchNeisSchoolSchedule(false, `${S.schedMonth}-01`);
         render();
       };
       const prevMo = root.querySelector('#sc-prev-mo');
