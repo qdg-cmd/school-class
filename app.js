@@ -354,6 +354,10 @@
         todos: S.todos,
         counseling: S.counseling,
         timetable: S.timetable,
+        timetableBySem: S.timetableBySem,
+        ttSemester: S.ttSemester,
+        ttView: S.ttView,
+        schoolEvents: S.schoolEvents,
         admissions: S.admissions,
         lessons: S.lessons,
         calendarEvents: S.calendarEvents,
@@ -425,16 +429,28 @@
     todoFilter: 'pending', // pending | done | all
     cnSearch: '',
     cnStudentKey: '',
+    cnPickerOpen: false,
     ttDay: (() => {
       const dow = new Date().getDay();
       return dow >= 1 && dow <= 5 ? ['일', '월', '화', '수', '목', '금', '토'][dow] : '월';
     })(),
+    ttSemester: String(savedCache.ttSemester || '1'),
+    ttView: String(savedCache.ttView || 'teacher'), // teacher | class | both
+    schedView: 'calendar', // calendar | list
+    schedMonth: todayStr().slice(0, 7),
+    schedSelectedDate: '',
+    tabHistory: [],
+    lastBackPressAt: 0,
     driveSheets: [],
     students: Array.isArray(savedCache.students) ? savedCache.students : [],
     attMap: savedCache.attMap && typeof savedCache.attMap === 'object' ? savedCache.attMap : {},
     todos: Array.isArray(savedCache.todos) ? savedCache.todos : [],
     counseling: Array.isArray(savedCache.counseling) ? savedCache.counseling : [],
     timetable: savedCache.timetable && typeof savedCache.timetable === 'object' ? savedCache.timetable : {},
+    timetableBySem: savedCache.timetableBySem && typeof savedCache.timetableBySem === 'object'
+      ? { '1': savedCache.timetableBySem['1'] || {}, '2': savedCache.timetableBySem['2'] || {} }
+      : { '1': {}, '2': {} },
+    schoolEvents: Array.isArray(savedCache.schoolEvents) ? savedCache.schoolEvents : [],
     admissions: Array.isArray(savedCache.admissions) ? savedCache.admissions : [],
     lessons: Array.isArray(savedCache.lessons) ? savedCache.lessons : [],
     calendarEvents: Array.isArray(savedCache.calendarEvents) ? savedCache.calendarEvents : [],
@@ -617,8 +633,16 @@
     const clr = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1:Z3000`)}:clear`;
     await gFetch(clr, { method: 'POST', body: '{}', ...opts });
     if (!rows.length) return;
-    const upd = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1`)}?valueInputOption=USER_ENTERED`;
+    const upd = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1`)}?valueInputOption=RAW`;
     await gFetch(upd, { method: 'PUT', body: JSON.stringify({ values: rows }), ...opts });
+  }
+
+  function parseTsEpoch(ts) {
+    const s = String(ts || '').trim();
+    if (!s) return 0;
+    const norm = s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s;
+    const ms = Date.parse(norm);
+    return Number.isNaN(ms) ? 0 : ms;
   }
 
   // ==================== Parsing & Merging (Parity with PC Python) ====================
@@ -668,7 +692,7 @@
         updatedAt: updatedAt || '1970-01-01T00:00:00Z',
         status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
       };
-      if (!map[key] || rec.updatedAt >= map[key].updatedAt) {
+      if (!map[key] || parseTsEpoch(rec.updatedAt) >= parseTsEpoch(map[key].updatedAt)) {
         map[key] = rec;
       }
     });
@@ -729,7 +753,7 @@
         updatedAt: updatedAt || '1970-01-01T00:00:00Z',
         status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
       };
-      if (!byId[id] || item.updatedAt >= byId[id].updatedAt) byId[id] = item;
+      if (!byId[id] || parseTsEpoch(item.updatedAt) >= parseTsEpoch(byId[id].updatedAt)) byId[id] = item;
     });
     return Object.values(byId);
   }
@@ -802,8 +826,23 @@
     return rows;
   }
 
+  function normTimetableKey(raw) {
+    const s = String(raw || '').trim();
+    const m = s.match(/^([월화수목금])[\-_](\d+)$/);
+    return m ? `${m[1]}-${m[2]}` : s;
+  }
+
+  function getTimetableCell(semKey, day, period) {
+    const semMap = (S.timetableBySem && S.timetableBySem[semKey]) || {};
+    const kDash = `${day}-${period}`;
+    const kUnder = `${day}_${period}`;
+    return semMap[kDash] || semMap[kUnder] || (semKey === S.ttSemester ? (S.timetable[kDash] || S.timetable[kUnder]) : null) || { teacher: '', classSubj: '' };
+  }
+
   function parseTimetableRows(rows) {
-    const map = {};
+    const bySem = { '1': {}, '2': {} };
+    let activeSem = '';
+    const schoolEvents = [];
     rows.forEach((r, idx) => {
       if (idx === 0 && r[0] === '요일_교시') return;
       const k = String(r[0] || '').trim();
@@ -821,9 +860,25 @@
         }
         return;
       }
-      map[k] = { teacher: String(r[1] || '').trim(), classSubj: String(r[2] || '').trim() };
+      if (k === '__활성학기__') {
+        const val = String(r[1] || '').trim();
+        if (val === '1' || val === '2') activeSem = val;
+        return;
+      }
+      if (k === '__학사__') {
+        const d = String(r[1] || '').trim().slice(0, 10);
+        const title = String(r[2] || '').trim();
+        if (d && title) schoolEvents.push({ date: d, title, source: String(r[3] || 'neis').trim() });
+        return;
+      }
+      const sem = String(r[3] || '').trim() === '2' ? '2' : (String(r[3] || '').trim() === '1' ? '1' : '1');
+      const nk = normTimetableKey(k);
+      bySem[sem][nk] = { teacher: String(r[1] || '').trim(), classSubj: String(r[2] || '').trim() };
     });
-    return map;
+    if (!activeSem) {
+      activeSem = Object.keys(bySem['2']).length > 0 && Object.keys(bySem['1']).length === 0 ? '2' : (S.ttSemester || '1');
+    }
+    return { bySem, activeSem, schoolEvents };
   }
 
   // ==================== Full Refresh / Read-Before-Write Sync ====================
@@ -854,7 +909,7 @@
         readSheetValues(sid, '출결상세!A1:N3000', gOpts),
         readSheetValues(sid, '할일관리!A1:G1500', gOpts),
         readSheetValues(sid, '상담상세!A1:I2000', gOpts),
-        readSheetValues(sid, '시간표!A1:C100', gOpts),
+        readSheetValues(sid, '시간표!A1:D300', gOpts),
         readSheetValues(sid, '대입관리!A1:D300', gOpts),
         readSheetValues(sid, '수업자료실!A1:C300', gOpts),
       ]);
@@ -864,7 +919,7 @@
       // Preserve any queued/unsynced local attendance mutations over older remote rows
       const queuedKeys = new Set(S.attQueue.map((q) => q.key));
       for (const [k, v] of Object.entries(S.attMap)) {
-        if (queuedKeys.has(k) && (!remoteAttMap[k] || v.updatedAt >= remoteAttMap[k].updatedAt)) {
+        if (queuedKeys.has(k) && (!remoteAttMap[k] || parseTsEpoch(v.updatedAt) >= parseTsEpoch(remoteAttMap[k].updatedAt))) {
           remoteAttMap[k] = v;
         }
       }
@@ -882,7 +937,11 @@
 
       S.todos = parseTodoRows(tdRows);
       S.counseling = parseCounselingRows(cnRows);
-      S.timetable = parseTimetableRows(ttRows);
+      const parsedTt = parseTimetableRows(ttRows);
+      S.timetableBySem = parsedTt.bySem;
+      S.ttSemester = parsedTt.activeSem || S.ttSemester || '1';
+      S.timetable = parsedTt.bySem[S.ttSemester] || {};
+      S.schoolEvents = parsedTt.schoolEvents || [];
       S.admissions = admRows.slice(1).filter((r) => r.length >= 3);
       S.lessons = lesRows.slice(1).filter((r) => r.length >= 2);
       fetchTodayMeals(true);
@@ -1054,7 +1113,7 @@
       const remoteRows = await readSheetValues(sid, '출결상세!A1:N3000', gOpts);
       const mergedMap = parseAttDetailRows(remoteRows);
       for (const [k, v] of Object.entries(S.attMap)) {
-        if (!mergedMap[k] || v.updatedAt >= mergedMap[k].updatedAt) {
+        if (!mergedMap[k] || parseTsEpoch(v.updatedAt) >= parseTsEpoch(mergedMap[k].updatedAt)) {
           mergedMap[k] = v;
         }
       }
@@ -1191,13 +1250,25 @@
     S.counseling = [
       { id: 'demo_cn_1', date: td, studentId: '10101', name: '김예시', category: '학부모통화', content: '병원 진료 후 내일 등교 예정', followUp: '진료확인서 수합', updatedAt: utcNowIso(), status: 'active' },
     ];
-    S.timetable = {
-      [`${S.ttDay}_1`]: { teacher: '수학 (1-1)', classSubj: '국어' },
-      [`${S.ttDay}_2`]: { teacher: '공강', classSubj: '수학' },
-      [`${S.ttDay}_3`]: { teacher: '수학 (1-3)', classSubj: '영어' },
-      [`${S.ttDay}_4`]: { teacher: '공강', classSubj: '통합과학' },
-      [`${S.ttDay}_5`]: { teacher: '수학 (1-2)', classSubj: '체육' },
+    S.timetableBySem = {
+      '1': {
+        [`${S.ttDay}-1`]: { teacher: '수학 (1-1)', classSubj: '국어' },
+        [`${S.ttDay}-2`]: { teacher: '공강', classSubj: '수학' },
+        [`${S.ttDay}-3`]: { teacher: '수학 (1-3)', classSubj: '영어' },
+        [`${S.ttDay}-4`]: { teacher: '공강', classSubj: '통합과학' },
+        [`${S.ttDay}-5`]: { teacher: '수학 (1-2)', classSubj: '체육' },
+      },
+      '2': {
+        [`${S.ttDay}-2`]: { teacher: '확통 (2-1)', classSubj: '영어' },
+        [`${S.ttDay}-4`]: { teacher: '확통 (2-2)', classSubj: '문학' },
+      },
     };
+    S.ttSemester = '1';
+    S.timetable = S.timetableBySem['1'];
+    S.schoolEvents = [
+      { date: shiftDate(td, 3), title: '2차 정기시험', source: 'neis' },
+      { date: shiftDate(td, 10), title: '교내 학예제', source: 'neis' },
+    ];
     S.calendarEvents = [
       { id: 'demo_ev_1', title: '2차 지필평가 시작', date: shiftDate(td, 3), time: '종일' },
       { id: 'demo_ev_2', title: '학급 회의', date: shiftDate(td, 5), time: '15:30' },
@@ -1303,6 +1374,7 @@
   // ==================== Modal: Attendance Editor Bottom Sheet ====================
 
   function openAttendanceEditor(student, date) {
+    try { window.history.pushState({ stsModal: true, tab: S.activeTab }, ''); } catch {}
     const stKey = studentKeyOf(student);
     const existing = S.attMap[`${stKey}|${date}`];
     const isActive = existing && existing.status !== 'deleted';
@@ -1536,6 +1608,72 @@
     }
   }
 
+  function navigateTab(nextTab, opts = {}) {
+    const { fromPop = false } = opts;
+    if (!nextTab) return;
+    if (nextTab === S.activeTab) return;
+    if (!fromPop) {
+      if (S.tabHistory[S.tabHistory.length - 1] !== S.activeTab) {
+        S.tabHistory.push(S.activeTab);
+        if (S.tabHistory.length > 30) S.tabHistory.shift();
+      }
+      try { window.history.pushState({ stsNav: true, tab: nextTab }, ''); } catch {}
+    }
+    S.activeTab = nextTab;
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  function getUnifiedScheduleEvents(opts = {}) {
+    const { fromDate = '', toDate = '' } = opts;
+    const td = todayStr();
+    const pendingTodos = S.todos.filter((t) => t.status !== 'deleted' && !t.completed);
+    const todoTitleSet = new Set(pendingTodos.map((t) => `${t.dueDate || ''}|${normalizeEventKey(t.title)}`));
+    const baseYr = Number((fromDate || td).slice(0, 4)) || new Date().getFullYear();
+    const hMap = { ...getKrHolidaysMap(baseYr - 1), ...getKrHolidaysMap(baseYr), ...getKrHolidaysMap(baseYr + 1) };
+    const raw = [];
+    for (const h of Object.values(hMap)) {
+      if (fromDate && h.date < fromDate) continue;
+      if (toDate && h.date > toDate) continue;
+      raw.push({ date: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4, kind: 'holiday' });
+    }
+    for (const ev of S.schoolEvents || []) {
+      const d = String(ev.date || '').slice(0, 10);
+      if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
+      const cleanT = stripEventPrefix(ev.title);
+      if (!cleanT) continue;
+      raw.push({ date: d, title: cleanT, tag: '학사', bg: '#e0e7ff', fg: '#3730a3', prio: 3, kind: 'school' });
+    }
+    for (const adm of S.admissions || []) {
+      if (adm[0] !== '일정') continue;
+      const d = String(adm[1] || '').slice(0, 10);
+      if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
+      raw.push({ date: d, title: stripEventPrefix(adm[2]), tag: adm[3] || '대입', bg: '#ede9fe', fg: '#6d28d9', prio: 3, kind: 'admission' });
+    }
+    for (const ev of S.calendarEvents || []) {
+      const d = String(ev.date || '').slice(0, 10);
+      if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
+      const rawT = String(ev.title || '');
+      const cleanT = stripEventPrefix(rawT);
+      if (!cleanT) continue;
+      if (rawT.startsWith('[할일]') && todoTitleSet.has(`${d}|${normalizeEventKey(cleanT)}`)) continue;
+      const tag = rawT.startsWith('[학사]') ? '학사' : rawT.startsWith('[대입]') ? '대입' : rawT.startsWith('[할일]') ? '할일' : '구글';
+      const prio = tag === '구글' ? 1 : 2;
+      raw.push({
+        id: ev.id,
+        date: d,
+        time: ev.time || '종일',
+        title: cleanT,
+        tag,
+        bg: tag === '구글' ? '#d1fae5' : '#e0e7ff',
+        fg: tag === '구글' ? '#065f46' : '#3730a3',
+        prio,
+        kind: 'google',
+      });
+    }
+    return dedupScheduleItems(raw).sort((a, b) => (a.date || '').localeCompare(b.date || '') || (b.prio || 0) - (a.prio || 0));
+  }
+
   function renderHomeTab() {
     const td = todayStr();
     const activeRecs = Object.values(S.attMap).filter((r) => r.status !== 'deleted');
@@ -1546,33 +1684,8 @@
     const ttDay = nowDow >= 1 && nowDow <= 5 ? dowNames[nowDow] : '월';
     const ttDayLabel = nowDow >= 1 && nowDow <= 5 ? `오늘(${ttDay}요일)` : '다가오는 월요일';
 
-    const yr = Number(td.slice(0, 4));
-    const hMap = { ...getKrHolidaysMap(yr), ...getKrHolidaysMap(yr + 1) };
     const horizon = shiftDate(td, 90);
-    const rawUpcoming = [];
-    for (const h of Object.values(hMap)) {
-      if (h.date >= td && h.date <= horizon) {
-        rawUpcoming.push({ date: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4 });
-      }
-    }
-    for (const adm of S.admissions || []) {
-      if (adm[0] === '일정' && adm[1] >= td) {
-        rawUpcoming.push({ date: adm[1], title: stripEventPrefix(adm[2]), tag: adm[3] || '대입', bg: '#e0e7ff', fg: '#3730a3', prio: 3 });
-      }
-    }
-    const todoTitleSet = new Set(pendingTodos.map((t) => `${t.dueDate || ''}|${normalizeEventKey(t.title)}`));
-    for (const ev of S.calendarEvents || []) {
-      if (!ev.date || ev.date < td) continue;
-      const rawT = String(ev.title || '');
-      const cleanT = stripEventPrefix(rawT);
-      if (!cleanT) continue;
-      if (rawT.startsWith('[할일]') && todoTitleSet.has(`${ev.date}|${normalizeEventKey(cleanT)}`)) continue;
-      const tag = rawT.startsWith('[학사]') ? '학사' : rawT.startsWith('[대입]') ? '대입' : rawT.startsWith('[할일]') ? '할일' : '구글';
-      const prio = tag === '구글' ? 1 : 2;
-      rawUpcoming.push({ date: ev.date, title: cleanT, tag, bg: tag === '구글' ? '#d1fae5' : '#e0e7ff', fg: tag === '구글' ? '#065f46' : '#3730a3', prio });
-    }
-    const upcomingEvs = dedupScheduleItems(rawUpcoming)
-      .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    const upcomingEvs = getUnifiedScheduleEvents({ fromDate: td, toDate: horizon });
 
     const attSnippet = todayRecs.length === 0
       ? '전원 정상 출석'
@@ -1694,19 +1807,35 @@
 
       <div class="m-card">
         <div class="m-row">
-          <strong style="font-size:14px;">🗓️ ${esc(ttDayLabel)} 시간표</strong>
-          <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="schedule">전체 일정</button>
+          <strong style="font-size:14px;">🗓️ ${esc(ttDayLabel)} 시간표 (${esc(S.ttSemester)}학기 · ${S.ttView === 'class' ? '우리 학급' : S.ttView === 'both' ? '내 수업+학급' : '내 수업'})</strong>
+          <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="schedule">전체 보기</button>
+        </div>
+        <div class="m-wrap" style="justify-content:space-between;">
+          <div class="m-wrap" style="gap:4px;">
+            <button class="m-btn m-btn-sm ${S.ttSemester === '1' ? 'm-btn-primary' : ''}" data-ttsem="1">1학기</button>
+            <button class="m-btn m-btn-sm ${S.ttSemester === '2' ? 'm-btn-primary' : ''}" data-ttsem="2">2학기</button>
+          </div>
+          <div class="m-wrap" style="gap:4px;">
+            <button class="m-btn m-btn-sm ${S.ttView === 'teacher' ? 'm-btn-soft-indigo' : ''}" data-ttview="teacher">내 수업</button>
+            <button class="m-btn m-btn-sm ${S.ttView === 'class' ? 'm-btn-soft-emerald' : ''}" data-ttview="class">우리 학급</button>
+            <button class="m-btn m-btn-sm ${S.ttView === 'both' ? 'm-btn-soft-sky' : ''}" data-ttview="both">함께</button>
+          </div>
         </div>
         ${[1, 2, 3, 4, 5, 6, 7].map((p) => {
-          const cell = S.timetable[`${ttDay}_${p}`] || { teacher: '', classSubj: '' };
-          const hasAny = Boolean(cell.teacher || cell.classSubj);
+          const cell = getTimetableCell(S.ttSemester, ttDay, p);
+          const txt = S.ttView === 'teacher'
+            ? (cell.teacher || '')
+            : S.ttView === 'class'
+            ? (cell.classSubj || '')
+            : (cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
+              ? `내 수업: ${cell.teacher} · 학급: ${cell.classSubj}`
+              : (cell.teacher || cell.classSubj || ''));
+          const hasAny = Boolean(txt);
           return `
             <div class="m-student-item" style="padding:7px 10px;background:${hasAny ? '#f0f9ff' : '#f8fafc'};">
               <span class="m-pill" style="background:${hasAny ? '#bae6fd' : '#e2e8f0'};color:${hasAny ? '#0369a1' : '#64748b'};">${p}교시</span>
               <span style="flex:1;font-size:12.5px;font-weight:${hasAny ? '800' : '600'};color:${hasAny ? '#0f172a' : '#94a3b8'};">
-                ${cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
-                  ? `내 수업: ${esc(cell.teacher)} · 학급: ${esc(cell.classSubj)}`
-                  : esc(cell.teacher || cell.classSubj || '공강 / 미입력')}
+                ${esc(txt || '공강 / 미입력')}
               </span>
             </div>`;
         }).join('')}
@@ -1897,19 +2026,49 @@
     const filtered = S.students.filter((s) => !q || s.name.toLowerCase().includes(q) || String(s.number).includes(q));
     if (!S.cnStudentKey && filtered.length > 0) S.cnStudentKey = studentKeyOf(filtered[0]);
     const picked = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey) || filtered[0] || null;
+    const pickedIdx = picked ? S.students.findIndex((s) => studentKeyOf(s) === studentKeyOf(picked)) : -1;
+    const cnCountByStudent = {};
+    for (const c of S.counseling) {
+      if (c.status === 'deleted') continue;
+      if (c.studentId) cnCountByStudent[c.studentId] = (cnCountByStudent[c.studentId] || 0) + 1;
+      if (c.name) cnCountByStudent[c.name] = (cnCountByStudent[c.name] || 0) + 1;
+    }
     const recs = picked
       ? S.counseling.filter((c) => c.status !== 'deleted' && (c.studentId === picked.studentId || c.name === picked.name))
       : [];
+    const showGrid = S.cnPickerOpen || !picked;
 
     return `
       <div class="m-card">
-        <strong style="font-size:14.5px;">💬 학생 상담 일지 · 비상연락처</strong>
-        <input id="cn-search" class="m-input" placeholder="학생 이름/번호 필터..." value="${esc(S.cnSearch)}" />
-        <select id="cn-pick" class="m-select">
+        <div class="m-row">
+          <strong style="font-size:14.5px;">💬 학생 상담 일지 · 비상연락처</strong>
+          ${S.students.length > 0 ? `<button class="m-btn m-btn-sm ${showGrid ? 'm-btn-primary' : 'm-btn-soft-sky'}" id="cn-toggle-picker">${showGrid ? '명단 접기 ▲' : '학생 선택 ▾'}</button>` : ''}
+        </div>
+        ${picked ? `
+          <div class="m-row" style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:11px;padding:8px 10px;">
+            <button class="m-btn m-btn-sm" id="cn-prev-st" ${pickedIdx <= 0 ? 'disabled' : ''}>◀</button>
+            <div style="text-align:center;flex:1;cursor:pointer;" id="cn-picked-bar">
+              <strong style="font-size:14.5px;color:#0c4a6e;">${esc(pad2(picked.number))}번 ${esc(picked.name)}</strong>
+              <span class="m-pill" style="margin-left:5px;background:#fff;color:#0369a1;">상담 ${recs.length}건</span>
+            </div>
+            <button class="m-btn m-btn-sm" id="cn-next-st" ${pickedIdx < 0 || pickedIdx >= S.students.length - 1 ? 'disabled' : ''}>▶</button>
+          </div>` : ''}
+        ${showGrid ? `
+          <input id="cn-search" class="m-input" style="padding:7px 10px;" placeholder="번호 또는 이름 빠른 검색..." value="${esc(S.cnSearch)}" />
           ${filtered.length === 0
-            ? '<option value="">불러온 학생 없음</option>'
-            : filtered.map((s) => `<option value="${esc(studentKeyOf(s))}" ${studentKeyOf(s) === (picked ? studentKeyOf(picked) : '') ? 'selected' : ''}>${esc(pad2(s.number))}번 ${esc(s.name)} (${esc(s.studentId)})</option>`).join('')}
-        </select>
+            ? '<div class="m-empty">불러온 학생이 없습니다.</div>'
+            : `<div class="m-st-chip-grid">
+                ${filtered.map((s) => {
+                  const sk = studentKeyOf(s);
+                  const isSel = picked && sk === studentKeyOf(picked);
+                  const hasCn = Boolean(cnCountByStudent[s.studentId] || cnCountByStudent[s.name]);
+                  return `<button type="button" class="m-st-chip ${isSel ? 'is-on' : ''}" data-cn-st="${esc(sk)}" title="${esc(pad2(s.number))}번 ${esc(s.name)}">
+                    <span>${esc(pad2(s.number))} ${esc(s.name)}</span>
+                    ${hasCn ? '<span class="m-cn-dot"></span>' : ''}
+                  </button>`;
+                }).join('')}
+              </div>
+              <div style="font-size:10.5px;color:#64748b;">• 초록 점(●)은 상담 기록이 있는 학생 · 터치하면 자동으로 접힙니다.</div>`}` : ''}
         ${picked ? `
           <div class="m-wrap">
             ${picked.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(picked.parentPhone)}">📞 보호자 ${esc(picked.parentPhone)}</a>
@@ -1952,53 +2111,132 @@
   function renderScheduleTab() {
     const days = ['월', '화', '수', '목', '금'];
     const periods = [1, 2, 3, 4, 5, 6, 7];
-    const uniqueCalEvs = dedupScheduleItems(
-      (S.calendarEvents || []).map((ev) => ({
-        ...ev,
-        title: stripEventPrefix(ev.title),
-        prio: String(ev.title || '').startsWith('[학사]') ? 2 : 1,
-      }))
-    );
+    const td = todayStr();
+    const ym = S.schedMonth || td.slice(0, 7);
+    const yr = Number(ym.slice(0, 4));
+    const mo = Number(ym.slice(5, 7)) - 1;
+    const monthStart = `${yr}-${pad2(mo + 1)}-01`;
+    const lastDay = new Date(yr, mo + 1, 0).getDate();
+    const monthEnd = `${yr}-${pad2(mo + 1)}-${pad2(lastDay)}`;
+    const firstDow = new Date(yr, mo, 1).getDay();
+    const hMap = { ...getKrHolidaysMap(yr - 1), ...getKrHolidaysMap(yr), ...getKrHolidaysMap(yr + 1) };
+
+    const monthEvents = getUnifiedScheduleEvents({ fromDate: monthStart, toDate: monthEnd });
+    const upcomingEvents = getUnifiedScheduleEvents({ fromDate: td, toDate: shiftDate(td, 180) });
+    const byDate = {};
+    for (const ev of monthEvents) {
+      (byDate[ev.date] = byDate[ev.date] || []).push(ev);
+    }
+    const listEvents = S.schedView === 'calendar'
+      ? (S.schedSelectedDate ? (byDate[S.schedSelectedDate] || []) : monthEvents)
+      : upcomingEvents;
+
+    let calCells = '';
+    for (let i = 0; i < firstDow; i++) calCells += '<div></div>';
+    for (let d = 1; d <= lastDay; d++) {
+      const iso = `${yr}-${pad2(mo + 1)}-${pad2(d)}`;
+      const dow = (firstDow + d - 1) % 7;
+      const hol = hMap[iso];
+      const dayEvs = byDate[iso] || [];
+      const numCol = hol || dow === 0 ? '#e11d48' : dow === 6 ? '#0284c7' : '#0f172a';
+      const firstEv = dayEvs[0];
+      calCells += `
+        <button type="button" class="m-sched-cal-cell ${iso === td ? 'is-today' : ''} ${iso === S.schedSelectedDate ? 'is-sel' : ''} ${hol ? 'is-hol' : ''}" data-sc-day="${iso}">
+          <span style="font-weight:800;color:${numCol};">${d}</span>
+          ${firstEv ? `<span class="m-sched-mini-tag" style="background:${firstEv.bg || '#e0e7ff'};color:${firstEv.fg || '#3730a3'};">${esc(firstEv.title.slice(0, 5))}</span>` : ''}
+          ${dayEvs.length > 1 ? `<span style="font-size:9px;color:#64748b;font-weight:800;">+${dayEvs.length - 1}</span>` : ''}
+        </button>`;
+    }
+
+    const semLabel = `${S.ttSemester}학기 · ${S.ttView === 'class' ? '우리 학급' : S.ttView === 'both' ? '내 수업+학급' : '내 수업'}`;
+    const semHasAny = Object.keys((S.timetableBySem && S.timetableBySem[S.ttSemester]) || {}).length > 0;
 
     return `
       <div class="m-card">
         <div class="m-row">
-          <strong style="font-size:14.5px;">🗓️ 요일별 시간표</strong>
-          <div class="m-wrap">
+          <strong style="font-size:14.5px;">🗓️ 시간표 (${esc(semLabel)})</strong>
+          <div class="m-wrap" style="gap:4px;">
+            <button class="m-btn m-btn-sm ${S.ttSemester === '1' ? 'm-btn-primary' : ''}" data-ttsem="1">1학기</button>
+            <button class="m-btn m-btn-sm ${S.ttSemester === '2' ? 'm-btn-primary' : ''}" data-ttsem="2">2학기</button>
+          </div>
+        </div>
+        <div class="m-row" style="flex-wrap:wrap;">
+          <div class="m-wrap" style="gap:4px;">
+            <button class="m-btn m-btn-sm ${S.ttView === 'teacher' ? 'm-btn-soft-indigo' : ''}" data-ttview="teacher">내 수업</button>
+            <button class="m-btn m-btn-sm ${S.ttView === 'class' ? 'm-btn-soft-emerald' : ''}" data-ttview="class">우리 학급</button>
+            <button class="m-btn m-btn-sm ${S.ttView === 'both' ? 'm-btn-soft-sky' : ''}" data-ttview="both">함께 보기</button>
+          </div>
+          <div class="m-wrap" style="gap:4px;">
             ${days.map((d) => `<button class="m-btn m-btn-sm ${S.ttDay === d ? 'm-btn-primary' : ''}" data-ttd="${d}">${d}</button>`).join('')}
           </div>
         </div>
+        ${!semHasAny ? '<div style="font-size:11.5px;color:#64748b;background:#f8fafc;padding:8px 10px;border-radius:9px;">이 학기에 동기화된 시간표가 아직 없습니다. PC에서 시간표 입력 후 [구글 시트 동기화]를 실행하고 모바일 상단 [↻ 동기화]를 눌러주세요.</div>' : ''}
         ${periods.map((p) => {
-          const cell = S.timetable[`${S.ttDay}_${p}`] || { teacher: '', classSubj: '' };
-          const hasAny = Boolean(cell.teacher || cell.classSubj);
+          const cell = getTimetableCell(S.ttSemester, S.ttDay, p);
+          const txt = S.ttView === 'teacher'
+            ? (cell.teacher || '')
+            : S.ttView === 'class'
+            ? (cell.classSubj || '')
+            : (cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
+              ? `내 수업: ${cell.teacher} · 학급: ${cell.classSubj}`
+              : (cell.teacher || cell.classSubj || ''));
+          const hasAny = Boolean(txt);
           return `
             <div class="m-student-item" style="background:${hasAny ? '#f0f9ff' : '#f8fafc'};">
               <span class="m-pill" style="background:${hasAny ? '#bae6fd' : '#e2e8f0'};color:${hasAny ? '#0369a1' : '#64748b'};">${p}교시</span>
               <div style="flex:1;font-weight:${hasAny ? '800' : '600'};color:${hasAny ? '#0f172a' : '#94a3b8'};">
-                ${cell.teacher && cell.classSubj && cell.teacher !== cell.classSubj
-                  ? `내 수업: ${esc(cell.teacher)} · 학급: ${esc(cell.classSubj)}`
-                  : esc(cell.teacher || cell.classSubj || '공강 / 미입력')}
+                ${esc(txt || '공강 / 미입력')}
               </div>
             </div>`;
         }).join('')}
       </div>
 
       <div class="m-card">
-        <strong style="font-size:14.5px;">📅 구글 캘린더 일정 (${uniqueCalEvs.length}건)</strong>
+        <div class="m-row">
+          <strong style="font-size:14.5px;">📅 학사 · 공휴일 · 구글 일정</strong>
+          <div class="m-wrap" style="gap:4px;">
+            <button class="m-btn m-btn-sm ${S.schedView === 'calendar' ? 'm-btn-primary' : ''}" data-sc-view="calendar">📅 달력</button>
+            <button class="m-btn m-btn-sm ${S.schedView === 'list' ? 'm-btn-primary' : ''}" data-sc-view="list">📋 리스트</button>
+          </div>
+        </div>
+
         <div style="display:grid;grid-template-columns:130px 1fr auto;gap:6px;">
-          <input type="date" id="cal-ev-date" class="m-input" style="padding:7px;" value="${esc(todayStr())}" />
+          <input type="date" id="cal-ev-date" class="m-input" style="padding:7px;" value="${esc(S.schedSelectedDate || td)}" />
           <input id="cal-ev-title" class="m-input" style="padding:7px;" placeholder="새 구글 일정 제목" />
           <button class="m-btn m-btn-primary m-btn-sm" id="cal-ev-add">추가</button>
         </div>
-        ${uniqueCalEvs.length === 0
-          ? '<div class="m-empty">예정된 구글 캘린더 일정이 없습니다.</div>'
-          : uniqueCalEvs.slice(0, 12).map((ev) => `
+
+        ${S.schedView === 'calendar' ? `
+          <div class="m-row" style="margin-top:2px;">
+            <button class="m-btn m-btn-sm" id="sc-prev-mo">◀</button>
+            <strong style="font-size:13.5px;">${yr}년 ${mo + 1}월</strong>
+            <div class="m-wrap" style="gap:4px;">
+              <button class="m-btn m-btn-sm m-btn-soft-sky" id="sc-this-mo">이번 달</button>
+              <button class="m-btn m-btn-sm" id="sc-next-mo">▶</button>
+            </div>
+          </div>
+          <div class="m-cal-grid" style="font-size:10.5px;font-weight:800;color:#64748b;text-align:center;">
+            <span style="color:#e11d48;">일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span style="color:#0284c7;">토</span>
+          </div>
+          <div class="m-cal-grid">${calCells}</div>
+          <div class="m-row" style="margin-top:4px;">
+            <strong style="font-size:12.5px;color:#334155;">${S.schedSelectedDate ? `${esc(formatDateDay(S.schedSelectedDate))} 일정 (${listEvents.length}건)` : `${yr}년 ${mo + 1}월 전체 일정 (${listEvents.length}건)`}</strong>
+            ${S.schedSelectedDate ? '<button class="m-btn m-btn-sm" id="sc-clr-day">월 전체 보기</button>' : ''}
+          </div>` : `
+          <div style="font-size:12px;font-weight:800;color:#334155;">다가오는 통합 일정 (${listEvents.length}건)</div>`}
+
+        ${listEvents.length === 0
+          ? '<div class="m-empty">표시할 일정이 없습니다.</div>'
+          : listEvents.slice(0, 30).map((ev) => `
             <div class="m-student-item">
               <div style="min-width:0;flex:1;">
-                <div style="font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.title)}</div>
-                <div style="font-size:11.5px;color:#64748b;">${esc(formatDateDay(ev.date))} · ${esc(ev.time)}</div>
+                <div style="display:flex;align-items:center;gap:5px;">
+                  <span class="m-pill" style="background:${ev.bg || '#e0e7ff'};color:${ev.fg || '#3730a3'};">${esc(ev.tag)}</span>
+                  <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.title)}</strong>
+                </div>
+                <div style="font-size:11.5px;color:#64748b;margin-top:2px;">${esc(formatDateDay(ev.date))}${ev.time && ev.time !== '종일' ? ` · ${esc(ev.time)}` : ''}</div>
               </div>
-              <button class="m-btn m-btn-sm m-btn-soft-rose" data-cal-del="${esc(ev.id)}">삭제</button>
+              ${ev.kind === 'google' && ev.id ? `<button class="m-btn m-btn-sm m-btn-soft-rose" data-cal-del="${esc(ev.id)}">삭제</button>` : ''}
             </div>`).join('')}
       </div>
 
@@ -2196,7 +2434,7 @@
       </div>`;
 
     root.querySelectorAll('[data-mtab]').forEach((b) => {
-      b.onclick = () => { S.activeTab = b.dataset.mtab; render(); window.scrollTo(0, 0); };
+      b.onclick = () => navigateTab(b.dataset.mtab);
     });
 
     const pwaTopBtn = root.querySelector('#pwa-install-btn');
@@ -2262,13 +2500,19 @@
   function bindTabEvents() {
     if (S.activeTab === 'home') {
       const goAtt = root.querySelector('#mh-go-att');
-      if (goAtt) goAtt.onclick = () => { S.activeTab = 'attendance'; render(); window.scrollTo(0, 0); };
+      if (goAtt) goAtt.onclick = () => navigateTab('attendance');
       const goSync = root.querySelector('#mh-go-sync');
-      if (goSync) goSync.onclick = () => { S.activeTab = 'sync'; render(); window.scrollTo(0, 0); };
+      if (goSync) goSync.onclick = () => navigateTab('sync');
       const mealRef = root.querySelector('#mh-meal-ref');
       if (mealRef) mealRef.onclick = () => { fetchTodayMeals(true); showToast('급식을 다시 불러옵니다.', 'info'); };
       root.querySelectorAll('[data-mh-tab]').forEach((b) => {
-        b.onclick = () => { S.activeTab = b.dataset.mhTab; render(); window.scrollTo(0, 0); };
+        b.onclick = () => navigateTab(b.dataset.mhTab);
+      });
+      root.querySelectorAll('[data-ttsem]').forEach((b) => {
+        b.onclick = () => { S.ttSemester = b.dataset.ttsem; saveDataCache(); render(); };
+      });
+      root.querySelectorAll('[data-ttview]').forEach((b) => {
+        b.onclick = () => { S.ttView = b.dataset.ttview; saveDataCache(); render(); };
       });
       root.querySelectorAll('[data-mh-att]').forEach((el) => {
         el.onclick = () => {
@@ -2360,9 +2604,29 @@
         };
       });
     } else if (S.activeTab === 'counseling') {
+      const togBtn = root.querySelector('#cn-toggle-picker');
+      if (togBtn) togBtn.onclick = () => { S.cnPickerOpen = !S.cnPickerOpen; render(); };
+      const pickBar = root.querySelector('#cn-picked-bar');
+      if (pickBar) pickBar.onclick = () => { S.cnPickerOpen = !S.cnPickerOpen; render(); };
+      const prevBtn = root.querySelector('#cn-prev-st');
+      if (prevBtn) prevBtn.onclick = () => {
+        const idx = S.students.findIndex((s) => studentKeyOf(s) === S.cnStudentKey);
+        if (idx > 0) { S.cnStudentKey = studentKeyOf(S.students[idx - 1]); render(); }
+      };
+      const nextBtn = root.querySelector('#cn-next-st');
+      if (nextBtn) nextBtn.onclick = () => {
+        const idx = S.students.findIndex((s) => studentKeyOf(s) === S.cnStudentKey);
+        if (idx >= 0 && idx < S.students.length - 1) { S.cnStudentKey = studentKeyOf(S.students[idx + 1]); render(); }
+      };
       const sr = root.querySelector('#cn-search');
-      sr.oninput = (e) => { S.cnSearch = e.target.value; render(); const el2 = root.querySelector('#cn-search'); if (el2) { el2.focus(); el2.setSelectionRange(el2.value.length, el2.value.length); } };
-      root.querySelector('#cn-pick').onchange = (e) => { S.cnStudentKey = e.target.value; render(); };
+      if (sr) sr.oninput = (e) => { S.cnSearch = e.target.value; render(); const el2 = root.querySelector('#cn-search'); if (el2) { el2.focus(); el2.setSelectionRange(el2.value.length, el2.value.length); } };
+      root.querySelectorAll('[data-cn-st]').forEach((b) => {
+        b.onclick = () => {
+          S.cnStudentKey = b.dataset.cnSt;
+          S.cnPickerOpen = false;
+          render();
+        };
+      });
       const addBtn = root.querySelector('#cn-add');
       if (addBtn) {
         addBtn.onclick = async () => {
@@ -2399,7 +2663,32 @@
         };
       });
     } else if (S.activeTab === 'schedule') {
+      root.querySelectorAll('[data-ttsem]').forEach((b) => { b.onclick = () => { S.ttSemester = b.dataset.ttsem; saveDataCache(); render(); }; });
+      root.querySelectorAll('[data-ttview]').forEach((b) => { b.onclick = () => { S.ttView = b.dataset.ttview; saveDataCache(); render(); }; });
       root.querySelectorAll('[data-ttd]').forEach((b) => { b.onclick = () => { S.ttDay = b.dataset.ttd; render(); }; });
+      root.querySelectorAll('[data-sc-view]').forEach((b) => { b.onclick = () => { S.schedView = b.dataset.scView; render(); }; });
+      const shiftSchedMonth = (delta) => {
+        const cur = S.schedMonth || todayStr().slice(0, 7);
+        const dt = new Date(Number(cur.slice(0, 4)), Number(cur.slice(5, 7)) - 1 + delta, 1);
+        S.schedMonth = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}`;
+        S.schedSelectedDate = '';
+        render();
+      };
+      const prevMo = root.querySelector('#sc-prev-mo');
+      if (prevMo) prevMo.onclick = () => shiftSchedMonth(-1);
+      const nextMo = root.querySelector('#sc-next-mo');
+      if (nextMo) nextMo.onclick = () => shiftSchedMonth(1);
+      const thisMo = root.querySelector('#sc-this-mo');
+      if (thisMo) thisMo.onclick = () => { S.schedMonth = todayStr().slice(0, 7); S.schedSelectedDate = ''; render(); };
+      const clrDay = root.querySelector('#sc-clr-day');
+      if (clrDay) clrDay.onclick = () => { S.schedSelectedDate = ''; render(); };
+      root.querySelectorAll('[data-sc-day]').forEach((b) => {
+        b.onclick = () => {
+          const d = b.dataset.scDay;
+          S.schedSelectedDate = S.schedSelectedDate === d ? '' : d;
+          render();
+        };
+      });
       root.querySelector('#cal-ev-add').onclick = async () => {
         const date = root.querySelector('#cal-ev-date').value;
         const title = root.querySelector('#cal-ev-title').value.trim();
@@ -2519,6 +2808,40 @@
     }
   }
 
+  // Hardware Back Button: Close Modal -> Previous Tab -> Double-Back to Exit
+  window.addEventListener('popstate', () => {
+    if (modalRoot.innerHTML.trim()) {
+      modalRoot.innerHTML = '';
+      try { window.history.pushState({ stsGuard: true, tab: S.activeTab }, ''); } catch {}
+      return;
+    }
+    if (S.tabHistory.length > 0) {
+      const prev = S.tabHistory.pop();
+      S.activeTab = prev || 'home';
+      render();
+      window.scrollTo(0, 0);
+      if (S.tabHistory.length === 0) {
+        try { window.history.pushState({ stsGuard: true, tab: S.activeTab }, ''); } catch {}
+      }
+      return;
+    }
+    if (S.activeTab !== 'home') {
+      S.activeTab = 'home';
+      render();
+      window.scrollTo(0, 0);
+      try { window.history.pushState({ stsGuard: true, tab: 'home' }, ''); } catch {}
+      return;
+    }
+    const now = Date.now();
+    if (now - S.lastBackPressAt < 2200) {
+      window.history.back();
+      return;
+    }
+    S.lastBackPressAt = now;
+    try { window.history.pushState({ stsGuard: true, tab: 'home' }, ''); } catch {}
+    showToast('뒤로가기를 한 번 더 누르면 앱이 종료됩니다.', 'info');
+  });
+
   // PWA Install & Service Worker Wiring
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
@@ -2566,6 +2889,10 @@
     } else {
       S.activeTab = 'home';
     }
+    try {
+      window.history.replaceState({ stsRoot: true, tab: S.activeTab }, '');
+      window.history.pushState({ stsGuard: true, tab: S.activeTab }, '');
+    } catch {}
     fetchTodayMeals(true);
     render();
 

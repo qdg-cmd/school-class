@@ -514,3 +514,90 @@ html, body {
 }
 .m-nutri-cal { background: #fef3c7; color: #92400e; }
 .m-nutri-pro { background: #dbeafe; color: #1d4ed8; }
+
+.m-st-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.m-st-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 7px 4px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f8fafc;
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: inherit;
+}
+
+.m-st-chip.is-on {
+  background: var(--sky);
+  border-color: var(--sky);
+  color: #fff;
+  font-weight: 900;
+}
+
+.m-st-chip .m-cn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #10b981;
+  flex-shrink: 0;
+}
+.m-st-chip.is-on .m-cn-dot { background: #fef08a; }
+
+.m-sched-cal-cell {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 4px 2px;
+  min-height: 48px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 2px;
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.m-sched-cal-cell.is-today {
+  border-color: var(--sky);
+  background: #f0f9ff;
+}
+
+.m-sched-cal-cell.is-sel {
+  border-color: var(--indigo);
+  background: var(--indigo-soft);
+  box-shadow: inset 0 0 0 1px var(--indigo);
+}
+
+.m-sched-cal-cell.is-hol {
+  background: #fff1f2;
+}
+
+.m-sched-mini-tag {
+  max-width: 100%;
+  font-size: 9px;
+  font-weight: 800;
+  padding: 1px 3px;
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
