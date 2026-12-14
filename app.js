@@ -35,6 +35,19 @@
     '7교시': ['15:40', '16:30'],
     종례: ['16:30', '16:40'],
   };
+  const DEFAULT_SMS_TEMPLATES = {
+    parent: '안녕하세요. {학생이름} 학생이 등교하지 않아 연락드립니다. 회신 부탁드립니다.',
+    earlyLeaveParent: '{학생이름} 학생 {사유} 조퇴하였습니다.',
+    holdParent: '안녕하세요, {학생이름} 학생 출결 확인 부탁드립니다.',
+    docMissingParent: '안녕하세요, {학생이름} 학생({날짜} {사유}) 결석 신고서 제출 부탁드립니다.',
+  };
+  const QUICK_ATT_PRESETS = [
+    { id: 'sick_late', label: '질병지각', cls: 'q-amber', build: () => ({ type: '지각', reason: '질병', recognitionSubType: '', period: autoPeriodForNow('지각', DAY_PERIODS), note: '몸살', reportSubmitted: false, expReportSubmitted: false }) },
+    { id: 'unexc_late', label: '미인정지각', cls: 'q-orange', build: () => ({ type: '지각', reason: '미인정', recognitionSubType: '', period: autoPeriodForNow('지각', DAY_PERIODS), note: '태만', reportSubmitted: false, expReportSubmitted: false }) },
+    { id: 'sick_abs', label: '질병결석', cls: 'q-rose', build: () => ({ type: '결석', reason: '질병', recognitionSubType: '', period: defaultPeriodForType('결석', DAY_PERIODS), note: '몸살', reportSubmitted: false, expReportSubmitted: false }) },
+    { id: 'rec_abs', label: '인정결석', cls: 'q-sky', build: () => ({ type: '결석', reason: '출석인정', recognitionSubType: '교외체험학습', period: defaultPeriodForType('결석', DAY_PERIODS), note: '교외체험', reportSubmitted: false, expReportSubmitted: false }) },
+    { id: 'hold', label: '보류', cls: 'q-slate', build: () => ({ type: '보류', reason: '보류', recognitionSubType: '', period: defaultPeriodForType('보류', DAY_PERIODS), note: '', reportSubmitted: false, expReportSubmitted: false }) },
+  ];
   const NOTE_BADGES = ['몸살', '감기', '두통', '태만', '체대입시', '생리통', '교외체험'];
   const AUTO_BADGE_BY_SUBTYPE = { 생리: '생리통', 교외체험학습: '교외체험' };
   const AUTO_BADGE_BY_REASON = { 질병: '몸살', 미인정: '태만' };
@@ -43,6 +56,52 @@
   function hhmmToMin(s) {
     const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
     return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  function normalizePeriodTimesMap(raw) {
+    const out = {};
+    for (const lbl of DAY_PERIODS) {
+      const def = DEFAULT_TIMES[lbl];
+      const v = raw && raw[lbl];
+      if (Array.isArray(v) && v.length >= 2 && hhmmToMin(v[0]) !== null && hhmmToMin(v[1]) !== null) {
+        out[lbl] = [String(v[0]), String(v[1])];
+      } else if (v && typeof v === 'object' && hhmmToMin(v.start) !== null && hhmmToMin(v.end) !== null) {
+        out[lbl] = [String(v.start), String(v.end)];
+      } else {
+        out[lbl] = [def[0], def[1]];
+      }
+    }
+    return out;
+  }
+
+  function getActivePeriodTimes() {
+    if (S?.cfg?.customPeriodTimes) return normalizePeriodTimesMap(S.cfg.customPeriodTimes);
+    if (S?.sheetPeriodTimes) return normalizePeriodTimesMap(S.sheetPeriodTimes);
+    return normalizePeriodTimesMap(DEFAULT_TIMES);
+  }
+
+  function getActiveSmsTemplates() {
+    return {
+      ...DEFAULT_SMS_TEMPLATES,
+      ...(S?.sheetSmsTemplates || {}),
+      ...(S?.cfg?.customSmsTemplates || {}),
+    };
+  }
+
+  function renderSmsTemplate(tpl, ctx = {}) {
+    return String(tpl || '')
+      .replace(/\{학생이름\}/g, ctx.name || '')
+      .replace(/\{날짜\}/g, ctx.date || '')
+      .replace(/\{구분\}/g, ctx.type || '')
+      .replace(/\{사유\}/g, ctx.reason || '')
+      .replace(/\{교시\}/g, ctx.period || '');
+  }
+
+  function buildSmsHref(phone, body) {
+    const clean = String(phone || '').replace(/[^\d+]/g, '');
+    if (!clean) return '#';
+    const sep = isIosBrowser ? '&' : '?';
+    return `sms:${clean}${sep}body=${encodeURIComponent(String(body || ''))}`;
   }
 
   function defaultPeriodForType(type, list = DAY_PERIODS) {
@@ -55,10 +114,11 @@
   function autoPeriodForNow(type, list = DAY_PERIODS, now = new Date()) {
     if (type === '결석' || type === '보류') return `${list[0]}~${list[list.length - 1]}`;
     if (type !== '지각' && type !== '조퇴') return '';
+    const times = getActivePeriodTimes();
     const hMin = now.getHours() * 60 + now.getMinutes();
     const mapped = list
       .map((lbl, idx) => {
-        const pair = DEFAULT_TIMES[lbl];
+        const pair = times[lbl] || DEFAULT_TIMES[lbl];
         const s = hhmmToMin(pair?.[0]);
         const e = hhmmToMin(pair?.[1]);
         return s !== null && e !== null ? { idx, lbl, s, e } : null;
@@ -280,6 +340,18 @@
     toastTimer = setTimeout(() => { toastRoot.innerHTML = ''; }, 2800);
   }
 
+  function showUndoToast(msg, onUndo) {
+    clearTimeout(toastTimer);
+    toastRoot.innerHTML = `<div class="m-toast is-ok"><span class="m-toast-undo"><span>${esc(msg)}</span><button type="button" id="m-toast-undo-btn">실행 취소</button></span></div>`;
+    const btn = toastRoot.querySelector('#m-toast-undo-btn');
+    if (btn) btn.onclick = () => {
+      clearTimeout(toastTimer);
+      toastRoot.innerHTML = '';
+      if (typeof onUndo === 'function') onUndo();
+    };
+    toastTimer = setTimeout(() => { toastRoot.innerHTML = ''; }, 3600);
+  }
+
   function loadCfg() {
     try {
       const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
@@ -291,9 +363,11 @@
         schoolCode: String(raw.schoolCode || '').trim(),
         schoolName: String(raw.schoolName || '').trim(),
         loginHint: String(raw.loginHint || '').trim(),
+        customPeriodTimes: raw.customPeriodTimes && typeof raw.customPeriodTimes === 'object' ? raw.customPeriodTimes : null,
+        customSmsTemplates: raw.customSmsTemplates && typeof raw.customSmsTemplates === 'object' ? raw.customSmsTemplates : null,
       };
     } catch {
-      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '' };
+      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '', customPeriodTimes: null, customSmsTemplates: null };
     }
   }
 
@@ -358,6 +432,10 @@
         ttSemester: S.ttSemester,
         ttView: S.ttView,
         schoolEvents: S.schoolEvents,
+        neisSchoolEvents: S.neisSchoolEvents,
+        neisSchedSchoolKey: S.neisSchedSchoolKey,
+        sheetPeriodTimes: S.sheetPeriodTimes,
+        sheetSmsTemplates: S.sheetSmsTemplates,
         admissions: S.admissions,
         lessons: S.lessons,
         calendarEvents: S.calendarEvents,
@@ -410,6 +488,7 @@
     tokenExpiresAt: hasValidToken ? savedSession.tokenExpiresAt : 0,
     user: savedSession.user,
     sessionExpired: Boolean(savedSession.user && !hasValidToken),
+    sessionExpiringSoon: false,
     demoMode: false,
     busy: false,
     showSecrets: false,
@@ -418,6 +497,15 @@
     activeTab: 'home', // home | attendance | todos | counseling | schedule | sync
     mealsToday: [],
     mealsLoadedDate: '',
+    mealDate: (() => {
+      const td = todayStr();
+      const dow = new Date(`${td}T00:00:00`).getDay();
+      return dow === 6 ? shiftDate(td, 2) : dow === 0 ? shiftDate(td, 1) : td;
+    })(),
+    mealViewMode: 'day', // day | week
+    mealsCacheByDate: {},
+    mealsWeekKey: '',
+    mealsWeekStatus: '',
     mealStatus: '', // '' | 'loading' | 'ok' | 'empty' | 'error'
     schoolResults: [],
     schoolSearchQuery: '',
@@ -426,10 +514,17 @@
     showCalendar: false,
     attFilter: 'all', // all | today | missing | hold
     attSearch: '',
+    quickAttMode: false,
     todoFilter: 'pending', // pending | done | all
     cnSearch: '',
     cnStudentKey: '',
     cnPickerOpen: false,
+    voiceListening: false,
+    voiceInterim: '',
+    sheetPeriodTimes: savedCache.sheetPeriodTimes && typeof savedCache.sheetPeriodTimes === 'object' ? savedCache.sheetPeriodTimes : null,
+    sheetSmsTemplates: savedCache.sheetSmsTemplates && typeof savedCache.sheetSmsTemplates === 'object' ? savedCache.sheetSmsTemplates : null,
+    neisSchoolEvents: Array.isArray(savedCache.neisSchoolEvents) ? savedCache.neisSchoolEvents : [],
+    neisSchedSchoolKey: String(savedCache.neisSchedSchoolKey || ''),
     ttDay: (() => {
       const dow = new Date().getDay();
       return dow >= 1 && dow <= 5 ? ['일', '월', '화', '수', '목', '금', '토'][dow] : '월';
@@ -871,6 +966,20 @@
         if (d && title) schoolEvents.push({ date: d, title, source: String(r[3] || 'neis').trim() });
         return;
       }
+      if (k === '__교시시각__') {
+        try {
+          const parsed = JSON.parse(String(r[1] || '{}'));
+          if (parsed && typeof parsed === 'object') S.sheetPeriodTimes = parsed;
+        } catch {}
+        return;
+      }
+      if (k === '__문자템플릿__') {
+        try {
+          const parsed = JSON.parse(String(r[1] || '{}'));
+          if (parsed && typeof parsed === 'object') S.sheetSmsTemplates = parsed;
+        } catch {}
+        return;
+      }
       const sem = String(r[3] || '').trim() === '2' ? '2' : (String(r[3] || '').trim() === '1' ? '1' : '1');
       const nk = normTimetableKey(k);
       bySem[sem][nk] = { teacher: String(r[1] || '').trim(), classSubj: String(r[2] || '').trim() };
@@ -945,6 +1054,7 @@
       S.admissions = admRows.slice(1).filter((r) => r.length >= 3);
       S.lessons = lesRows.slice(1).filter((r) => r.length >= 2);
       fetchTodayMeals(true);
+      fetchNeisSchoolSchedule();
 
       // Google Calendar upcoming events
       try {
@@ -1296,19 +1406,70 @@
     };
   }
 
-  async function fetchTodayMeals(force = false) {
-    const td = todayStr();
-    if (S.demoMode) return;
+  function shiftMealWeekday(iso, delta) {
+    let cur = shiftDate(iso || todayStr(), delta);
+    for (let i = 0; i < 4; i++) {
+      const dow = new Date(`${cur}T00:00:00`).getDay();
+      if (dow !== 0 && dow !== 6) return cur;
+      cur = shiftDate(cur, delta >= 0 ? 1 : -1);
+    }
+    return cur;
+  }
+
+  function getWeekMonFri(iso) {
+    const d = new Date(`${iso || todayStr()}T00:00:00`);
+    const dow = d.getDay();
+    const monDelta = dow === 0 ? 1 : dow === 6 ? 2 : 1 - dow;
+    const mon = shiftDate(iso || todayStr(), monDelta);
+    return [0, 1, 2, 3, 4].map((offset) => shiftDate(mon, offset));
+  }
+
+  function parseMealRowsFromNeis(rows) {
+    return (rows || []).map((r) => {
+      const nutri = parseMealNutrition(r.NTR_INFO);
+      const rawYmd = String(r.MLSV_YMD || '').trim();
+      const dateIso = rawYmd.length === 8 ? `${rawYmd.slice(0, 4)}-${rawYmd.slice(4, 6)}-${rawYmd.slice(6, 8)}` : '';
+      return {
+        date: dateIso,
+        type: String(r.MMEAL_SC_NM || '중식').trim(),
+        calories: String(r.CAL_INFO || '').trim(),
+        protein: nutri.protein,
+        carbs: nutri.carbs,
+        fat: nutri.fat,
+        menu: String(r.DDISH_NM || '').replace(/<br\s*\/?>/gi, '\n').trim(),
+      };
+    });
+  }
+
+  async function fetchTodayMeals(force = false, targetDate = S.mealDate || todayStr()) {
+    const dt = targetDate || todayStr();
+    S.mealDate = dt;
+    if (S.demoMode) {
+      S.mealsToday = [
+        { date: dt, type: '중식', calories: '650.4 Kcal', protein: '28.5g', menu: '잡곡밥\n김치찌개\n돈까스\n시금치나물\n깍두기\n요구르트' },
+      ];
+      S.mealsCacheByDate[dt] = S.mealsToday;
+      S.mealStatus = 'ok';
+      if (S.activeTab === 'home') render();
+      return;
+    }
     if (!S.cfg.atptCode || !S.cfg.schoolCode) {
       S.mealStatus = '';
       S.mealsToday = [];
       return;
     }
-    if (!force && S.mealsLoadedDate === td && S.mealStatus === 'ok') return;
-    S.mealsLoadedDate = td;
+    if (!force && Array.isArray(S.mealsCacheByDate[dt])) {
+      S.mealsToday = S.mealsCacheByDate[dt];
+      S.mealsLoadedDate = dt;
+      S.mealStatus = S.mealsToday.length > 0 ? 'ok' : 'empty';
+      if (S.activeTab === 'home') render();
+      return;
+    }
+    S.mealsLoadedDate = dt;
     S.mealStatus = 'loading';
+    if (S.activeTab === 'home') render();
     try {
-      const ymd = td.replace(/-/g, '');
+      const ymd = dt.replace(/-/g, '');
       const url = `https://open.neis.go.kr/hub/mealServiceDietInfo?Type=json&pIndex=1&pSize=5&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&MLSV_YMD=${ymd}`;
       const res = await fetch(url);
       if (!res.ok) {
@@ -1318,23 +1479,133 @@
       }
       const data = await res.json();
       const rows = data?.mealServiceDietInfo?.[1]?.row || [];
-      S.mealsToday = rows.map((r) => {
-        const nutri = parseMealNutrition(r.NTR_INFO);
-        return {
-          type: String(r.MMEAL_SC_NM || '중식').trim(),
-          calories: String(r.CAL_INFO || '').trim(),
-          protein: nutri.protein,
-          carbs: nutri.carbs,
-          fat: nutri.fat,
-          menu: String(r.DDISH_NM || '').replace(/<br\s*\/?>/gi, '\n').trim(),
-        };
-      });
+      S.mealsToday = parseMealRowsFromNeis(rows);
+      S.mealsCacheByDate[dt] = S.mealsToday;
       S.mealStatus = S.mealsToday.length > 0 ? 'ok' : 'empty';
       if (S.activeTab === 'home') render();
     } catch {
       S.mealStatus = 'error';
       if (S.activeTab === 'home') render();
     }
+  }
+
+  async function fetchWeeklyMeals(baseIso = S.mealDate || todayStr(), force = false) {
+    const days = getWeekMonFri(baseIso);
+    const weekKey = `${S.cfg.schoolCode}|${days[0]}~${days[4]}`;
+    if (S.demoMode) {
+      days.forEach((d, idx) => {
+        S.mealsCacheByDate[d] = [{ date: d, type: '중식', calories: `${640 + idx * 18}.2 Kcal`, protein: `${27 + idx * 2}.4g`, menu: `잡곡밥\n${['김치찌개', '된장국', '미역국', '육개장', '어묵국'][idx]}\n${['돈까스', '제육볶음', '닭갈비', '생선까스', '불고기'][idx]}\n나물무침\n김치` }];
+      });
+      S.mealsWeekKey = weekKey;
+      S.mealsWeekStatus = 'ok';
+      if (S.activeTab === 'home') render();
+      return;
+    }
+    if (!S.cfg.atptCode || !S.cfg.schoolCode) return;
+    if (!force && S.mealsWeekKey === weekKey && S.mealsWeekStatus === 'ok') return;
+    S.mealsWeekKey = weekKey;
+    S.mealsWeekStatus = 'loading';
+    if (S.activeTab === 'home') render();
+    try {
+      const fromYmd = days[0].replace(/-/g, '');
+      const toYmd = days[4].replace(/-/g, '');
+      const url = `https://open.neis.go.kr/hub/mealServiceDietInfo?Type=json&pIndex=1&pSize=30&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&MLSV_FROM_YMD=${fromYmd}&MLSV_TO_YMD=${toYmd}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        S.mealsWeekStatus = 'error';
+        if (S.activeTab === 'home') render();
+        return;
+      }
+      const data = await res.json();
+      const all = parseMealRowsFromNeis(data?.mealServiceDietInfo?.[1]?.row || []);
+      days.forEach((d) => { S.mealsCacheByDate[d] = []; });
+      all.forEach((m) => {
+        if (m.date && S.mealsCacheByDate[m.date]) S.mealsCacheByDate[m.date].push(m);
+      });
+      if (S.mealsCacheByDate[S.mealDate]) S.mealsToday = S.mealsCacheByDate[S.mealDate];
+      S.mealsWeekStatus = 'ok';
+      if (S.activeTab === 'home') render();
+    } catch {
+      S.mealsWeekStatus = 'error';
+      if (S.activeTab === 'home') render();
+    }
+  }
+
+  async function fetchNeisSchoolSchedule(force = false) {
+    if (S.demoMode || !S.cfg.atptCode || !S.cfg.schoolCode) return;
+    const now = new Date();
+    const schoolYear = now.getMonth() + 1 <= 2 ? now.getFullYear() - 1 : now.getFullYear();
+    const sKey = `${S.cfg.atptCode}|${S.cfg.schoolCode}|${schoolYear}`;
+    if (!force && S.neisSchedSchoolKey === sKey && S.neisSchoolEvents.length > 0) return;
+    try {
+      const url = `https://open.neis.go.kr/hub/SchoolSchedule?Type=json&pIndex=1&pSize=300&ATPT_OFCDC_SC_CODE=${encodeURIComponent(S.cfg.atptCode)}&SD_SCHUL_CODE=${encodeURIComponent(S.cfg.schoolCode)}&AA_FROM_YMD=${schoolYear}0301&AA_TO_YMD=${schoolYear + 1}0228`;
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      const rows = data?.SchoolSchedule?.[1]?.row || [];
+      const parsed = [];
+      for (const r of rows) {
+        const ymd = String(r.AA_YMD || '').trim();
+        const nm = String(r.EVENT_NM || '').trim();
+        if (ymd.length !== 8 || !nm || nm === '토요휴업일') continue;
+        parsed.push({
+          date: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
+          title: nm,
+          source: 'neis',
+        });
+      }
+      S.neisSchoolEvents = parsed;
+      S.neisSchedSchoolKey = sKey;
+      saveDataCache();
+      if (S.activeTab === 'home' || S.activeTab === 'schedule') render();
+    } catch {}
+  }
+
+  function computeLivePeriodStatus(now = new Date()) {
+    const dow = now.getDay();
+    const dowNames = ['일', '월', '화', '수', '목', '금', '토'];
+    if (dow === 0 || dow === 6) {
+      return { icon: '🌿', text: '즐거운 주말입니다 · 다가오는 월요일 시간표를 확인하세요' };
+    }
+    const dayKor = dowNames[dow];
+    const times = getActivePeriodTimes();
+    const curMin = now.getHours() * 60 + now.getMinutes();
+    const slots = DAY_PERIODS.map((lbl) => {
+      const pair = times[lbl] || DEFAULT_TIMES[lbl];
+      const s = hhmmToMin(pair?.[0]);
+      const e = hhmmToMin(pair?.[1]);
+      const pMatch = lbl.match(/^(\d+)교시$/);
+      let subj = '';
+      if (pMatch) {
+        const cell = getTimetableCell(S.ttSemester, dayKor, Number(pMatch[1]));
+        subj = S.ttView === 'class' ? (cell.classSubj || cell.teacher || '') : (cell.teacher || cell.classSubj || '');
+      }
+      return s !== null && e !== null ? { lbl, s, e, subj, isPeriod: Boolean(pMatch) } : null;
+    }).filter(Boolean).sort((a, b) => a.s - b.s);
+
+    if (!slots.length) return { icon: '⏰', text: '교시 시각표를 설정해 주세요' };
+    if (curMin < slots[0].s) {
+      return { icon: '🌅', text: `${slots[0].lbl} 시작까지 ${slots[0].s - curMin}분 (${String(Math.floor(slots[0].s / 60)).padStart(2, '0')}:${pad2(slots[0].s % 60)})` };
+    }
+    for (let i = 0; i < slots.length; i++) {
+      const cur = slots[i];
+      if (curMin >= cur.s && curMin < cur.e) {
+        const rem = cur.e - curMin;
+        const subjStr = cur.subj ? ` (${cur.subj})` : cur.isPeriod ? ' (공강)' : '';
+        return { icon: '🔔', text: `현재 ${cur.lbl} 진행 중${subjStr} · 종료까지 ${rem}분` };
+      }
+      const next = slots[i + 1];
+      if (next && curMin >= cur.e && curMin < next.s) {
+        const rem = next.s - curMin;
+        const isLunch = next.s - cur.e >= 35;
+        const subjStr = next.subj ? ` (${next.subj})` : next.isPeriod ? ' (공강)' : '';
+        return {
+          icon: isLunch ? '🍽️' : '☕',
+          text: `${isLunch ? '점심시간' : '쉬는시간'} · ${next.lbl}${subjStr} 시작까지 ${rem}분`,
+        };
+      }
+    }
+    return { icon: '🏠', text: '오늘 정규 수업이 종료되었습니다 · 수고하셨습니다!' };
   }
 
   async function searchSchoolsNeis(query) {
@@ -1587,6 +1858,13 @@
           <button class="m-btn m-btn-sm m-btn-primary" id="banner-reconnect-btn">원터치 재연결</button>
         </div>`;
     }
+    if (S.sessionExpiringSoon && S.user && !S.sessionExpired) {
+      return `
+        <div class="m-sync-banner is-pending">
+          <span>⏰ 구글 로그인 세션이 곧 만료됩니다</span>
+          <button class="m-btn m-btn-sm m-btn-primary" id="banner-reconnect-btn">1초 연장</button>
+        </div>`;
+    }
     return '';
   }
 
@@ -1612,6 +1890,7 @@
     const { fromPop = false } = opts;
     if (!nextTab) return;
     if (nextTab === S.activeTab) return;
+    if (S.voiceListening) stopCounselingVoice(true);
     if (!fromPop) {
       if (S.tabHistory[S.tabHistory.length - 1] !== S.activeTab) {
         S.tabHistory.push(S.activeTab);
@@ -1637,7 +1916,7 @@
       if (toDate && h.date > toDate) continue;
       raw.push({ date: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4, kind: 'holiday' });
     }
-    for (const ev of S.schoolEvents || []) {
+    for (const ev of [...(S.schoolEvents || []), ...(S.neisSchoolEvents || [])]) {
       const d = String(ev.date || '').slice(0, 10);
       if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
       const cleanT = stripEventPrefix(ev.title);
@@ -1697,23 +1976,46 @@
       if (!S.cfg.schoolCode) {
         return `<div class="m-empty">학교가 아직 지정되지 않았습니다. <button class="m-btn m-btn-sm m-btn-soft-sky" data-mh-tab="sync" style="margin-left:4px;">학교 지정하기</button></div>`;
       }
-      if (S.mealStatus === 'loading') {
-        return '<div class="m-empty">나이스(NEIS)에서 오늘 급식을 불러오는 중...</div>';
-      }
-      if (S.mealStatus === 'error') {
-        return '<div class="m-empty">급식 정보를 불러오지 못했습니다. 우측 [↻] 버튼을 눌러 다시 시도해 주세요.</div>';
-      }
-      if (!S.mealsToday || S.mealsToday.length === 0) {
-        return '<div class="m-empty">오늘 등록된 급식이 없습니다. (주말·방학 또는 미등록)</div>';
-      }
       const renderMealNutri = (m) => `
         <div class="m-wrap" style="gap:5px;">
           <span class="m-pill" style="background:#d1fae5;color:#065f46;">${esc(m.type)}</span>
           ${m.calories ? `<span class="m-nutri-pill m-nutri-cal">🔥 ${esc(m.calories)}</span>` : ''}
           ${m.protein ? `<span class="m-nutri-pill m-nutri-pro">💪 단백질 ${esc(m.protein)}</span>` : ''}
         </div>`;
-      if (S.mealsToday.length === 1) {
-        const m = S.mealsToday[0];
+      if (S.mealViewMode === 'week') {
+        if (S.mealsWeekStatus === 'loading') {
+          return '<div class="m-empty">이번 주(월~금) 식단을 불러오는 중...</div>';
+        }
+        const weekDays = getWeekMonFri(S.mealDate || td);
+        return `
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${weekDays.map((dIso) => {
+              const list = S.mealsCacheByDate[dIso] || [];
+              const lunch = list.find((x) => x.type === '중식') || list[0];
+              const isSel = dIso === S.mealDate;
+              return `
+                <div style="padding:8px 10px;background:${isSel ? '#f0fdf4' : '#fff'};border:1px solid ${isSel ? '#34d399' : '#a7f3d0'};border-radius:10px;font-size:12px;color:#064e3b;display:flex;flex-direction:column;gap:4px;">
+                  <div class="m-row">
+                    <strong>${esc(formatDateDay(dIso).slice(5))}</strong>
+                    ${lunch ? `<div class="m-wrap" style="gap:4px;">${lunch.calories ? `<span class="m-nutri-pill m-nutri-cal">🔥 ${esc(lunch.calories)}</span>` : ''}${lunch.protein ? `<span class="m-nutri-pill m-nutri-pro">💪 ${esc(lunch.protein)}</span>` : ''}</div>` : '<span style="font-size:11px;color:#94a3b8;">급식 없음</span>'}
+                  </div>
+                  ${lunch ? `<div style="font-size:11.5px;color:#065f46;line-height:1.45;">${esc(lunch.menu.split('\n').map((x) => x.replace(/\s*\([0-9.]+\)/g, '').trim()).filter(Boolean).join(' · '))}</div>` : ''}
+                </div>`;
+            }).join('')}
+          </div>`;
+      }
+      if (S.mealStatus === 'loading') {
+        return '<div class="m-empty">나이스(NEIS)에서 급식을 불러오는 중...</div>';
+      }
+      if (S.mealStatus === 'error') {
+        return '<div class="m-empty">급식 정보를 불러오지 못했습니다. [↻] 버튼을 눌러 다시 시도해 주세요.</div>';
+      }
+      const curMeals = S.mealsCacheByDate[S.mealDate] || S.mealsToday || [];
+      if (!curMeals || curMeals.length === 0) {
+        return `<div class="m-empty">${esc(formatDateDay(S.mealDate))} 등록된 급식이 없습니다. (방학·휴업 또는 미등록)</div>`;
+      }
+      if (curMeals.length === 1) {
+        const m = curMeals[0];
         const dishes = String(m.menu || '').split('\n').map((x) => x.trim()).filter(Boolean);
         return `
           ${renderMealNutri(m)}
@@ -1721,17 +2023,24 @@
             ${dishes.map((d) => `<div style="padding:6px 8px;background:#fff;border:1px solid #a7f3d0;border-radius:8px;font-size:11.5px;font-weight:600;color:#064e3b;">${esc(d)}</div>`).join('')}
           </div>`;
       }
-      return S.mealsToday.map((m) => `
+      return curMeals.map((m) => `
         <div style="padding:8px 10px;background:#fff;border:1px solid #a7f3d0;border-radius:10px;font-size:12px;color:#064e3b;display:flex;flex-direction:column;gap:5px;">
           ${renderMealNutri(m)}
           <span style="white-space:pre-line;line-height:1.5;">${esc(m.menu)}</span>
         </div>`).join('');
     };
 
+    const liveStatus = computeLivePeriodStatus();
+    const mealDateLbl = S.mealDate === td ? '오늘' : formatDateDay(S.mealDate).slice(5);
+
     return `
       <div class="m-home-hero">
         <div style="font-size:11.5px;color:#93c5fd;font-weight:800;">모바일 통합 교무 대시보드 · ${esc(S.cfg.sheetTitle || '스마트 교무실')} (${S.students.length}명)</div>
         <div style="font-size:17px;font-weight:900;">${esc(formatDateDay(td))}</div>
+        <div class="m-countdown-bar" id="mh-countdown-bar">
+          <span id="mh-countdown-text">${esc(liveStatus.icon)} ${esc(liveStatus.text)}</span>
+          <button type="button" class="m-btn m-btn-sm" data-mh-tab="sync" style="padding:2px 7px;font-size:10.5px;background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.28);color:#fff;">시각</button>
+        </div>
         <div class="m-wrap">
           <button class="m-btn m-btn-sm" id="mh-go-att" style="background:#38bdf8;border-color:#38bdf8;color:#0f172a;font-weight:900;">출결 입력 바로가기 →</button>
           ${!S.user ? `<button class="m-btn m-btn-sm" id="mh-go-sync" style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.3);color:#fff;">구글 연동/로그인</button>` : ''}
@@ -1757,10 +2066,15 @@
       </div>
 
       <div class="m-card" style="background:#ecfdf5;border-color:#a7f3d0;">
-        <div class="m-row">
-          <strong style="font-size:14px;color:#065f46;">🍱 오늘의 급식 (${esc(S.cfg.schoolName || '학교 미지정')})</strong>
-          <div class="m-wrap">
-            ${S.cfg.schoolCode ? `<button class="m-btn m-btn-sm" id="mh-meal-ref" style="background:#fff;border-color:#6ee7b7;color:#065f46;">↻</button>` : ''}
+        <div class="m-row" style="flex-wrap:wrap;">
+          <strong style="font-size:14px;color:#065f46;">🍱 급식 (${esc(S.cfg.schoolName || '학교 미지정')})</strong>
+          <div class="m-wrap" style="gap:4px;">
+            ${S.cfg.schoolCode ? `
+              <button class="m-btn m-btn-sm" id="mh-meal-prev" style="background:#fff;border-color:#6ee7b7;color:#065f46;" title="이전 평일">◀</button>
+              <button class="m-btn m-btn-sm" id="mh-meal-today" style="background:#fff;border-color:#6ee7b7;color:#065f46;">${esc(mealDateLbl)}</button>
+              <button class="m-btn m-btn-sm" id="mh-meal-next" style="background:#fff;border-color:#6ee7b7;color:#065f46;" title="다음 평일">▶</button>
+              <button class="m-btn m-btn-sm ${S.mealViewMode === 'week' ? 'm-btn-emerald' : ''}" id="mh-meal-week" style="${S.mealViewMode === 'week' ? '' : 'background:#fff;border-color:#6ee7b7;color:#065f46;'}">${S.mealViewMode === 'week' ? '일간' : '주간'}</button>
+              <button class="m-btn m-btn-sm" id="mh-meal-ref" style="background:#fff;border-color:#6ee7b7;color:#065f46;">↻</button>` : ''}
             <button class="m-btn m-btn-sm" data-mh-tab="sync" style="background:#fff;border-color:#6ee7b7;color:#065f46;">학교</button>
           </div>
         </div>
@@ -1927,6 +2241,7 @@
           <button class="m-btn m-btn-sm ${S.attFilter === 'today' ? 'm-btn-primary' : ''}" data-af="today">선택일 변동 (${dateRecs.length})</button>
           <button class="m-btn m-btn-sm ${S.attFilter === 'missing' ? 'm-btn-rose' : 'm-btn-soft-rose'}" data-af="missing">미제출 (${missingRecs.length})</button>
           <button class="m-btn m-btn-sm ${S.attFilter === 'hold' ? 'm-btn-soft-amber' : ''}" data-af="hold">보류 (${holdRecs.length})</button>
+          <button class="m-btn m-btn-sm ${S.quickAttMode ? 'm-btn-emerald' : 'm-btn-soft-indigo'}" id="att-quick-tog">⚡ 빠른입력 ${S.quickAttMode ? 'ON' : 'OFF'}</button>
         </div>
         <input id="att-search" class="m-input" placeholder="번호 또는 이름 검색..." value="${esc(S.attSearch)}" />
       </div>
@@ -1935,14 +2250,23 @@
 
       ${S.attFilter === 'missing' && missingRecs.length > 0 ? `
         <div class="m-card" style="border-color:#fecdd3;background:#fff1f2;">
-          <strong style="font-size:13.5px;color:#be123c;">📄 미제출 서류 원터치 완료 처리</strong>
-          ${missingRecs.map((r) => `
-            <div class="m-student-item">
-              <div>
-                <strong>${esc(r.name)}</strong> <span style="font-size:11.5px;color:#64748b;">${esc(r.date)} · ${esc(r.type)}(${esc(r.reason)})</span>
-              </div>
-              <button class="m-btn m-btn-sm m-btn-emerald" data-mark-rep="${esc(r.studentId || r.name)}|${esc(r.date)}">제출 완료 ✓</button>
-            </div>`).join('')}
+          <strong style="font-size:13.5px;color:#be123c;">📄 미제출 서류 원터치 완료 · 안내 문자</strong>
+          ${missingRecs.map((r) => {
+            const stObj = S.students.find((s) => s.studentId === r.studentId || s.name === r.name);
+            const tpls = getActiveSmsTemplates();
+            const smsTxt = renderSmsTemplate(tpls.docMissingParent, { name: r.name, date: r.date.slice(5), type: r.type, reason: r.reason, period: r.period });
+            const smsUrl = stObj?.parentPhone ? buildSmsHref(stObj.parentPhone, smsTxt) : '';
+            return `
+              <div class="m-student-item">
+                <div>
+                  <strong>${esc(r.name)}</strong> <span style="font-size:11.5px;color:#64748b;">${esc(r.date)} · ${esc(r.type)}(${esc(r.reason)})</span>
+                </div>
+                <div class="m-wrap" style="gap:4px;">
+                  ${smsUrl ? `<a class="m-btn m-btn-sm m-btn-soft-indigo" href="${esc(smsUrl)}" title="보호자 서류 안내 문자">✉️ 문자</a>` : ''}
+                  <button class="m-btn m-btn-sm m-btn-emerald" data-mark-rep="${esc(r.studentId || r.name)}|${esc(r.date)}">제출 완료 ✓</button>
+                </div>
+              </div>`;
+          }).join('')}
         </div>` : ''}
 
       <div class="m-card">
@@ -1950,7 +2274,7 @@
           <strong style="font-size:14px;">학생 출결 입력 · 수정 (${esc(formatDateDay(S.selectedDate))})</strong>
           ${!S.demoMode && S.attQueue.length === 0 && S.attSyncLastAt
             ? `<span class="m-sync-chip is-ok">✓ 시트 동기화됨 ${esc(S.attSyncLastAt)}</span>`
-            : '<span style="font-size:11px;color:#64748b;">학생을 터치해 빠른 입력</span>'}
+            : `<span style="font-size:11px;color:#64748b;">${S.quickAttMode ? '⚡ 원터치 버튼으로 즉시 입력' : '학생을 터치해 상세 입력'}</span>`}
         </div>
         ${S.students.length === 0
           ? '<div class="m-empty">불러온 명렬표가 없습니다.<br/>[연동] 탭에서 구글 로그인 후 통합 시트를 선택해 주세요.</div>'
@@ -1960,21 +2284,35 @@
               const stKey = studentKeyOf(st);
               const rec = byStudentOnDate[st.studentId] || byStudentOnDate[st.name];
               const syncChip = rec ? renderAttSyncChip(stKey, S.selectedDate) : (S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'pending' || S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'syncing' ? renderAttSyncChip(stKey, S.selectedDate) : '');
+              const tpls = getActiveSmsTemplates();
+              let smsUrl = '';
+              if (rec && st.parentPhone) {
+                const tplKey = rec.type === '보류' ? 'holdParent' : rec.type === '조퇴' ? 'earlyLeaveParent' : (isDocRequired(rec) && !rec.reportSubmitted) ? 'docMissingParent' : 'parent';
+                const smsBody = renderSmsTemplate(tpls[tplKey] || tpls.parent, { name: st.name, date: S.selectedDate.slice(5), type: rec.type, reason: rec.reason, period: rec.period });
+                smsUrl = buildSmsHref(st.parentPhone, smsBody);
+              }
               return `
-                <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(stKey)}" style="cursor:pointer;">
-                  <div style="min-width:0;flex:1;">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      <strong>${esc(pad2(st.number))} ${esc(st.name)}</strong>
-                      ${rec ? `<span class="m-pill badge-${esc(rec.type)}">${esc(rec.type)}·${esc(rec.reason)}${rec.recognitionSubType ? `(${esc(rec.recognitionSubType)})` : ''}</span>` : '<span style="font-size:11.5px;color:#94a3b8;">정상 출석</span>'}
-                      ${rec && isDocRequired(rec) ? `<span class="m-pill" style="background:${rec.reportSubmitted ? '#d1fae5' : '#ffe4e6'};color:${rec.reportSubmitted ? '#065f46' : '#be123c'};">${rec.reportSubmitted ? '서류✓' : '서류미제출'}</span>` : ''}
-                      ${syncChip}
+                <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(stKey)}" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:4px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <strong>${esc(pad2(st.number))} ${esc(st.name)}</strong>
+                        ${rec ? `<span class="m-pill badge-${esc(rec.type)}">${esc(rec.type)}·${esc(rec.reason)}${rec.recognitionSubType ? `(${esc(rec.recognitionSubType)})` : ''}</span>` : '<span style="font-size:11.5px;color:#94a3b8;">정상 출석</span>'}
+                        ${rec && isDocRequired(rec) ? `<span class="m-pill" style="background:${rec.reportSubmitted ? '#d1fae5' : '#ffe4e6'};color:${rec.reportSubmitted ? '#065f46' : '#be123c'};">${rec.reportSubmitted ? '서류✓' : '서류미제출'}</span>` : ''}
+                        ${syncChip}
+                      </div>
+                      ${rec && (rec.period || rec.note) ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">${esc(rec.period)}${rec.note ? ` · ${esc(rec.note)}` : ''}</div>` : ''}
                     </div>
-                    ${rec && (rec.period || rec.note) ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">${esc(rec.period)}${rec.note ? ` · ${esc(rec.note)}` : ''}</div>` : ''}
+                    <div class="m-wrap" style="flex-shrink:0;gap:4px;" onclick="event.stopPropagation()">
+                      ${smsUrl ? `<a class="m-btn m-btn-sm m-btn-soft-indigo" href="${esc(smsUrl)}" title="보호자 안내 문자">✉️</a>` : ''}
+                      ${st.parentPhone ? `<a class="m-btn m-btn-sm" href="tel:${esc(st.parentPhone)}" title="보호자 전화">📞</a>` : ''}
+                      <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(stKey)}">${rec ? '수정' : '입력'}</button>
+                    </div>
                   </div>
-                  <div class="m-wrap" style="flex-shrink:0;" onclick="event.stopPropagation()">
-                    ${st.parentPhone ? `<a class="m-btn m-btn-sm" href="tel:${esc(st.parentPhone)}" title="보호자 전화">📞</a>` : ''}
-                    <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(stKey)}">${rec ? '수정' : '입력'}</button>
-                  </div>
+                  ${S.quickAttMode ? `
+                    <div class="m-quick-bar" onclick="event.stopPropagation()">
+                      ${QUICK_ATT_PRESETS.map((pr) => `<button type="button" class="m-quick-btn ${pr.cls}" data-qatt="${esc(stKey)}|${pr.id}">${esc(pr.label)}</button>`).join('')}
+                    </div>` : ''}
                 </div>`;
             }).join('')}
       </div>`;
@@ -2079,7 +2417,13 @@
 
       ${picked ? `
         <div class="m-card">
-          <strong style="font-size:13.5px;">+ ${esc(picked.name)} 학생 상담 기록 추가</strong>
+          <div class="m-row">
+            <strong style="font-size:13.5px;">+ ${esc(picked.name)} 학생 상담 기록 추가</strong>
+            <button type="button" class="m-btn m-btn-sm m-voice-btn ${S.voiceListening ? 'is-rec' : 'm-btn-soft-rose'}" id="cn-voice-btn">
+              ${S.voiceListening ? '⏹ 음성 정지' : '🎤 말로 입력'}
+            </button>
+          </div>
+          ${S.voiceListening ? `<div id="cn-voice-live" style="font-size:11.5px;color:#be123c;background:#fff1f2;border:1px solid #fecdd3;border-radius:9px;padding:6px 9px;font-weight:700;">🎤 연속 듣는 중... (정지를 누르기 전까지 이어서 받아씁니다)${S.voiceInterim ? `<div style="color:#475569;margin-top:2px;">${esc(S.voiceInterim)}</div>` : ''}</div>` : ''}
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
             <input type="date" id="cn-date" class="m-input" value="${esc(todayStr())}" />
             <select id="cn-cat" class="m-select">${CN_CATS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
@@ -2351,6 +2695,59 @@
           </div>` : ''}
       </div>
 
+      <div class="m-card">
+        <details>
+          <summary style="cursor:pointer;font-size:14px;font-weight:800;color:#0f172a;padding:2px 0;">⏰ 교시 시작·종료 시각 설정 (카운트다운·지각 기준)</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">
+            <div style="font-size:11.5px;color:#64748b;line-height:1.5;">
+              PC 출결 설정의 교시 시각과 자동 연동되며, 여기서 직접 수정하면 홈 교시 카운트다운과 지각·조퇴 자동교시에 즉시 반영됩니다.
+            </div>
+            ${(() => {
+              const curTimes = getActivePeriodTimes();
+              return DAY_PERIODS.map((lbl) => `
+                <div class="m-time-row">
+                  <strong>${esc(lbl)}</strong>
+                  <input type="time" class="m-input" style="padding:5px 7px;font-size:12px;" data-pt-start="${esc(lbl)}" value="${esc(curTimes[lbl][0])}" />
+                  <span style="text-align:center;color:#94a3b8;">~</span>
+                  <input type="time" class="m-input" style="padding:5px 7px;font-size:12px;" data-pt-end="${esc(lbl)}" value="${esc(curTimes[lbl][1])}" />
+                </div>`).join('');
+            })()}
+            <div class="m-wrap" style="margin-top:4px;">
+              <button type="button" class="m-btn m-btn-emerald" id="sy-save-times" style="flex:1;">교시 시각 저장</button>
+              <button type="button" class="m-btn m-btn-sm" id="sy-reset-times">PC/기본값 복원</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="m-card">
+        <details>
+          <summary style="cursor:pointer;font-size:14px;font-weight:800;color:#0f172a;padding:2px 0;">✉️ 학부모 안내 문자(SMS) 문구 설정</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+            <div style="font-size:11.5px;color:#64748b;line-height:1.5;">
+              치환 변수: <code>{학생이름}</code> <code>{날짜}</code> <code>{구분}</code> <code>{사유}</code> <code>{교시}</code> (PC 문자 양식과 자동 연동)
+            </div>
+            ${(() => {
+              const tpls = getActiveSmsTemplates();
+              return [
+                ['docMissingParent', '결석신고서 미제출 안내'],
+                ['holdParent', '보류(출결 확인 요청)'],
+                ['earlyLeaveParent', '조퇴 안내'],
+                ['parent', '일반 출결 안내'],
+              ].map(([k, lbl]) => `
+                <div>
+                  <label style="font-size:11.5px;font-weight:800;color:#334155;">${esc(lbl)}</label>
+                  <input class="m-input" style="margin-top:3px;font-size:12.5px;" data-sms-tpl="${k}" value="${esc(tpls[k] || '')}" />
+                </div>`).join('');
+            })()}
+            <div class="m-wrap">
+              <button type="button" class="m-btn m-btn-emerald" id="sy-save-sms" style="flex:1;">문자 문구 저장</button>
+              <button type="button" class="m-btn m-btn-sm" id="sy-reset-sms">PC/기본값 복원</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <div class="m-card" style="background:#f8fafc;">
         <div class="m-row">
           <strong style="font-size:14px;">📲 스마트폰 앱으로 설치하기 (PWA)</strong>
@@ -2503,8 +2900,41 @@
       if (goAtt) goAtt.onclick = () => navigateTab('attendance');
       const goSync = root.querySelector('#mh-go-sync');
       if (goSync) goSync.onclick = () => navigateTab('sync');
+      const mealPrev = root.querySelector('#mh-meal-prev');
+      if (mealPrev) mealPrev.onclick = () => {
+        const nextD = shiftMealWeekday(S.mealDate || todayStr(), -1);
+        S.mealDate = nextD;
+        if (S.mealViewMode === 'week') fetchWeeklyMeals(nextD);
+        else fetchTodayMeals(false, nextD);
+      };
+      const mealNext = root.querySelector('#mh-meal-next');
+      if (mealNext) mealNext.onclick = () => {
+        const nextD = shiftMealWeekday(S.mealDate || todayStr(), 1);
+        S.mealDate = nextD;
+        if (S.mealViewMode === 'week') fetchWeeklyMeals(nextD);
+        else fetchTodayMeals(false, nextD);
+      };
+      const mealToday = root.querySelector('#mh-meal-today');
+      if (mealToday) mealToday.onclick = () => {
+        const td0 = todayStr();
+        const dow = new Date(`${td0}T00:00:00`).getDay();
+        S.mealDate = dow === 6 ? shiftDate(td0, 2) : dow === 0 ? shiftDate(td0, 1) : td0;
+        if (S.mealViewMode === 'week') fetchWeeklyMeals(S.mealDate);
+        else fetchTodayMeals(false, S.mealDate);
+      };
+      const mealWeek = root.querySelector('#mh-meal-week');
+      if (mealWeek) mealWeek.onclick = () => {
+        S.mealViewMode = S.mealViewMode === 'week' ? 'day' : 'week';
+        if (S.mealViewMode === 'week') fetchWeeklyMeals(S.mealDate || todayStr());
+        else fetchTodayMeals(false, S.mealDate || todayStr());
+        render();
+      };
       const mealRef = root.querySelector('#mh-meal-ref');
-      if (mealRef) mealRef.onclick = () => { fetchTodayMeals(true); showToast('급식을 다시 불러옵니다.', 'info'); };
+      if (mealRef) mealRef.onclick = () => {
+        if (S.mealViewMode === 'week') fetchWeeklyMeals(S.mealDate || todayStr(), true);
+        else fetchTodayMeals(true, S.mealDate || todayStr());
+        showToast('급식을 다시 불러옵니다.', 'info');
+      };
       root.querySelectorAll('[data-mh-tab]').forEach((b) => {
         b.onclick = () => navigateTab(b.dataset.mhTab);
       });
@@ -2543,6 +2973,33 @@
       });
       root.querySelectorAll('[data-af]').forEach((b) => {
         b.onclick = () => { S.attFilter = b.dataset.af; render(); };
+      });
+      const quickTog = root.querySelector('#att-quick-tog');
+      if (quickTog) quickTog.onclick = () => { S.quickAttMode = !S.quickAttMode; render(); };
+      root.querySelectorAll('[data-qatt]').forEach((b) => {
+        b.onclick = () => {
+          const [stKey, pid] = b.dataset.qatt.split('|');
+          const st = S.students.find((s) => studentKeyOf(s) === stKey);
+          const preset = QUICK_ATT_PRESETS.find((p) => p.id === pid);
+          if (!st || !preset) return;
+          const date = S.selectedDate;
+          const prevRec = S.attMap[`${stKey}|${date}`] ? { ...S.attMap[`${stKey}|${date}`] } : null;
+          try {
+            enqueueAttendanceMutation(st, date, preset.build());
+            showUndoToast(`✓ ${st.name} ${preset.label} 등록`, () => {
+              try {
+                if (prevRec && prevRec.status !== 'deleted') {
+                  enqueueAttendanceMutation(st, date, prevRec);
+                } else {
+                  enqueueAttendanceMutation(st, date, 'delete');
+                }
+                showToast(`${st.name} 입력을 취소했습니다.`, 'info');
+              } catch (e2) { showToast(e2.message, 'error'); }
+            });
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        };
       });
       const srch = root.querySelector('#att-search');
       srch.oninput = (e) => { S.attSearch = e.target.value; render(); const el2 = root.querySelector('#att-search'); if (el2) { el2.focus(); el2.setSelectionRange(el2.value.length, el2.value.length); } };
@@ -2627,6 +3084,8 @@
           render();
         };
       });
+      const voiceBtn = root.querySelector('#cn-voice-btn');
+      if (voiceBtn) voiceBtn.onclick = () => toggleCounselingVoice();
       const addBtn = root.querySelector('#cn-add');
       if (addBtn) {
         addBtn.onclick = async () => {
@@ -2791,6 +3250,46 @@
         schBtn.onclick = () => searchSchoolsNeis(schInput.value);
         schInput.onkeydown = (e) => { if (e.key === 'Enter') searchSchoolsNeis(schInput.value); };
       }
+      const saveTimesBtn = root.querySelector('#sy-save-times');
+      if (saveTimesBtn) saveTimesBtn.onclick = () => {
+        const nextTimes = {};
+        DAY_PERIODS.forEach((lbl) => {
+          const sEl = root.querySelector(`[data-pt-start="${lbl}"]`);
+          const eEl = root.querySelector(`[data-pt-end="${lbl}"]`);
+          const sVal = sEl?.value || DEFAULT_TIMES[lbl][0];
+          const eVal = eEl?.value || DEFAULT_TIMES[lbl][1];
+          nextTimes[lbl] = [sVal, eVal];
+        });
+        S.cfg.customPeriodTimes = nextTimes;
+        saveCfg(S.cfg);
+        showToast('교시 시각표를 저장했습니다. 카운트다운에 즉시 반영됩니다.', 'success');
+        render();
+      };
+      const resetTimesBtn = root.querySelector('#sy-reset-times');
+      if (resetTimesBtn) resetTimesBtn.onclick = () => {
+        S.cfg.customPeriodTimes = null;
+        saveCfg(S.cfg);
+        showToast('교시 시각을 PC/기본 설정으로 복원했습니다.', 'info');
+        render();
+      };
+      const saveSmsBtn = root.querySelector('#sy-save-sms');
+      if (saveSmsBtn) saveSmsBtn.onclick = () => {
+        const nextSms = { ...getActiveSmsTemplates() };
+        root.querySelectorAll('[data-sms-tpl]').forEach((inp) => {
+          nextSms[inp.dataset.smsTpl] = inp.value.trim();
+        });
+        S.cfg.customSmsTemplates = nextSms;
+        saveCfg(S.cfg);
+        showToast('학부모 안내 문자 문구를 저장했습니다.', 'success');
+        render();
+      };
+      const resetSmsBtn = root.querySelector('#sy-reset-sms');
+      if (resetSmsBtn) resetSmsBtn.onclick = () => {
+        S.cfg.customSmsTemplates = null;
+        saveCfg(S.cfg);
+        showToast('문자 문구를 PC/기본 설정으로 복원했습니다.', 'info');
+        render();
+      };
       root.querySelectorAll('[data-pick-school]').forEach((b) => {
         b.onclick = () => {
           const picked = S.schoolResults[Number(b.dataset.pickSchool)];
@@ -2800,13 +3299,127 @@
           S.cfg.schoolName = picked.schoolName;
           saveCfg(S.cfg);
           S.mealsLoadedDate = '';
-          showToast(`${picked.schoolName} 급식이 연동되었습니다.`, 'success');
+          S.mealsCacheByDate = {};
+          S.neisSchedSchoolKey = '';
+          showToast(`${picked.schoolName} 급식·학사일정이 연동되었습니다.`, 'success');
           fetchTodayMeals(true);
+          fetchNeisSchoolSchedule(true);
           render();
         };
       });
     }
   }
+
+  // Continuous Voice Dictation for Counseling Notes (Android Chrome + iOS Safari)
+  let voiceRecog = null;
+  function stopCounselingVoice(silent = false) {
+    S.voiceListening = false;
+    S.voiceInterim = '';
+    if (voiceRecog) {
+      try { voiceRecog.onend = null; voiceRecog.stop(); } catch {}
+      voiceRecog = null;
+    }
+    if (!silent && S.activeTab === 'counseling') {
+      const ta = root.querySelector('#cn-text');
+      const savedDraft = ta ? ta.value : '';
+      render();
+      const ta2 = root.querySelector('#cn-text');
+      if (ta2 && savedDraft) ta2.value = savedDraft;
+    }
+  }
+
+  function toggleCounselingVoice() {
+    if (S.voiceListening) {
+      stopCounselingVoice(false);
+      showToast('음성 입력을 정지했습니다.', 'info');
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast('이 브라우저는 음성 인식을 지원하지 않습니다. 키보드 마이크 버튼을 이용해 주세요.', 'error');
+      return;
+    }
+    S.voiceListening = true;
+    S.voiceInterim = '';
+    const startSession = () => {
+      if (!S.voiceListening) return;
+      try {
+        const rec = new SR();
+        rec.lang = 'ko-KR';
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.onresult = (ev) => {
+          let finalChunk = '';
+          let interim = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const tr = ev.results[i][0]?.transcript || '';
+            if (ev.results[i].isFinal) finalChunk += tr;
+            else interim += tr;
+          }
+          if (finalChunk.trim()) {
+            const ta = root.querySelector('#cn-text');
+            if (ta) {
+              const cur = ta.value.trim();
+              ta.value = cur ? `${cur} ${finalChunk.trim()}` : finalChunk.trim();
+            }
+          }
+          S.voiceInterim = interim.trim();
+          const liveEl = root.querySelector('#cn-voice-live');
+          if (liveEl) {
+            liveEl.innerHTML = `🎤 연속 듣는 중... (정지를 누르기 전까지 이어서 받아씁니다)${S.voiceInterim ? `<div style="color:#475569;margin-top:2px;">${esc(S.voiceInterim)}</div>` : ''}`;
+          }
+        };
+        rec.onerror = (err) => {
+          if (err?.error === 'not-allowed' || err?.error === 'service-not-allowed') {
+            stopCounselingVoice(false);
+            showToast('마이크 권한을 허용해 주세요.', 'error');
+          }
+        };
+        rec.onend = () => {
+          // Auto-restart seamlessly on mobile pause until user taps Stop
+          if (S.voiceListening && S.activeTab === 'counseling') {
+            setTimeout(() => { if (S.voiceListening) startSession(); }, 180);
+          }
+        };
+        voiceRecog = rec;
+        rec.start();
+      } catch {
+        stopCounselingVoice(false);
+        showToast('음성 인식을 시작할 수 없습니다. 키보드 마이크를 이용해 주세요.', 'error');
+      }
+    };
+    const ta = root.querySelector('#cn-text');
+    const draft = ta ? ta.value : '';
+    render();
+    const ta2 = root.querySelector('#cn-text');
+    if (ta2 && draft) ta2.value = draft;
+    startSession();
+  }
+
+  // Live 30s period countdown ticker & 60s proactive Google session monitor
+  setInterval(() => {
+    const el = root.querySelector('#mh-countdown-text');
+    if (el && S.activeTab === 'home') {
+      const st = computeLivePeriodStatus();
+      el.textContent = `${st.icon} ${st.text}`;
+    }
+    if (S.user && !S.demoMode && S.tokenExpiresAt) {
+      const remain = S.tokenExpiresAt - Date.now();
+      const wasSoon = S.sessionExpiringSoon;
+      const wasExp = S.sessionExpired;
+      if (remain <= 60000) {
+        S.sessionExpired = true;
+        S.sessionExpiringSoon = false;
+      } else if (remain <= 8 * 60 * 1000) {
+        S.sessionExpiringSoon = true;
+      } else {
+        S.sessionExpiringSoon = false;
+      }
+      if (wasSoon !== S.sessionExpiringSoon || wasExp !== S.sessionExpired) {
+        render();
+      }
+    }
+  }, 30000);
 
   // Hardware Back Button: Close Modal -> Previous Tab -> Double-Back to Exit
   window.addEventListener('popstate', () => {
@@ -2894,6 +3507,7 @@
       window.history.pushState({ stsGuard: true, tab: S.activeTab }, '');
     } catch {}
     fetchTodayMeals(true);
+    fetchNeisSchoolSchedule();
     render();
 
     // Auto-resume active session on refresh with zero login prompt
