@@ -1,6 +1,8 @@
 /* Smart Teacher Studio — Standalone Mobile Web App (GitHub Pages Ready, Zero Secrets) */
 (() => {
   const STORAGE_KEY = 'sts_mobile_cfg_v1';
+  const SESSION_KEY = 'sts_mobile_session_v1';
+  const CACHE_KEY = 'sts_mobile_cache_v1';
   const OAUTH_SCOPES = [
     'openid',
     'email',
@@ -288,14 +290,78 @@
         atptCode: String(raw.atptCode || '').trim(),
         schoolCode: String(raw.schoolCode || '').trim(),
         schoolName: String(raw.schoolName || '').trim(),
+        loginHint: String(raw.loginHint || '').trim(),
       };
     } catch {
-      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '' };
+      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '' };
     }
   }
 
   function saveCfg(cfg) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+  }
+
+  function loadSession() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SESSION_KEY) || '{}');
+      return {
+        accessToken: String(raw.accessToken || ''),
+        tokenExpiresAt: Number(raw.tokenExpiresAt || 0),
+        user: raw.user && typeof raw.user === 'object' ? raw.user : null,
+      };
+    } catch {
+      return { accessToken: '', tokenExpiresAt: 0, user: null };
+    }
+  }
+
+  function saveSession() {
+    if (S.demoMode) return;
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify({
+        accessToken: S.accessToken || '',
+        tokenExpiresAt: S.tokenExpiresAt || 0,
+        user: S.user || null,
+      }));
+      if (S.user?.email && S.cfg.loginHint !== S.user.email) {
+        S.cfg.loginHint = S.user.email;
+        saveCfg(S.cfg);
+      }
+    } catch {}
+  }
+
+  function clearSessionStorage() {
+    try {
+      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(CACHE_KEY);
+    } catch {}
+  }
+
+  function loadDataCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveDataCache() {
+    if (S.demoMode) return;
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({
+        students: S.students,
+        attMap: S.attMap,
+        todos: S.todos,
+        counseling: S.counseling,
+        timetable: S.timetable,
+        admissions: S.admissions,
+        lessons: S.lessons,
+        calendarEvents: S.calendarEvents,
+        lastSyncAt: S.lastSyncAt,
+        attQueue: S.attQueue,
+        syncStateByKey: S.syncStateByKey,
+      }));
+    } catch {}
   }
 
   function extractSheetId(val) {
@@ -326,16 +392,25 @@
     try { window.history.replaceState({}, '', window.location.pathname); } catch {}
   }
 
+  const savedSession = loadSession();
+  const savedCache = loadDataCache();
+  const hasValidToken = Boolean(savedSession.accessToken && Date.now() < savedSession.tokenExpiresAt - 60000);
+  const isStandaloneDisplay = Boolean(
+    window.matchMedia?.('(display-mode: standalone)')?.matches || window.navigator?.standalone === true
+  );
+  const isIosBrowser = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+
   const S = {
     cfg: initialCfg,
-    accessToken: '',
-    tokenExpiresAt: 0,
-    user: null,
+    accessToken: hasValidToken ? savedSession.accessToken : '',
+    tokenExpiresAt: hasValidToken ? savedSession.tokenExpiresAt : 0,
+    user: savedSession.user,
+    sessionExpired: Boolean(savedSession.user && !hasValidToken),
     demoMode: false,
     busy: false,
     showSecrets: false,
     authError: '',
-    lastSyncAt: '',
+    lastSyncAt: String(savedCache.lastSyncAt || ''),
     activeTab: 'home', // home | attendance | todos | counseling | schedule | sync
     mealsToday: [],
     mealsLoadedDate: '',
@@ -355,14 +430,22 @@
       return dow >= 1 && dow <= 5 ? ['일', '월', '화', '수', '목', '금', '토'][dow] : '월';
     })(),
     driveSheets: [],
-    students: [], // [{studentId, number, name, studentPhone, parentPhone}]
-    attMap: {}, // key `${stKey}|${date}` -> {date, studentId, number, name, type, reason, recognitionSubType, isExperiential, period, note, reportSubmitted, expReportSubmitted, updatedAt, status}
-    todos: [], // [{id, title, dueDate, completed, studentName, updatedAt, status}]
-    counseling: [], // [{id, date, studentId, name, category, content, followUp, updatedAt, status}]
-    timetable: {}, // `${day}_${period}` -> {teacher, classSubj}
-    admissions: [],
-    lessons: [],
-    calendarEvents: [],
+    students: Array.isArray(savedCache.students) ? savedCache.students : [],
+    attMap: savedCache.attMap && typeof savedCache.attMap === 'object' ? savedCache.attMap : {},
+    todos: Array.isArray(savedCache.todos) ? savedCache.todos : [],
+    counseling: Array.isArray(savedCache.counseling) ? savedCache.counseling : [],
+    timetable: savedCache.timetable && typeof savedCache.timetable === 'object' ? savedCache.timetable : {},
+    admissions: Array.isArray(savedCache.admissions) ? savedCache.admissions : [],
+    lessons: Array.isArray(savedCache.lessons) ? savedCache.lessons : [],
+    calendarEvents: Array.isArray(savedCache.calendarEvents) ? savedCache.calendarEvents : [],
+    attQueue: Array.isArray(savedCache.attQueue) ? savedCache.attQueue : [],
+    syncStateByKey: savedCache.syncStateByKey && typeof savedCache.syncStateByKey === 'object' ? savedCache.syncStateByKey : {},
+    attSyncStatus: Array.isArray(savedCache.attQueue) && savedCache.attQueue.length > 0 ? 'pending' : 'idle', // idle | pending | syncing | synced | error
+    attSyncError: '',
+    attSyncLastAt: '',
+    deferredInstallPrompt: null,
+    isStandalone: isStandaloneDisplay,
+    isIos: isIosBrowser,
   };
 
   function studentKeyOf(st) {
@@ -379,6 +462,7 @@
   // ==================== Google API Client ====================
 
   let gisTokenClient = null;
+  const verifiedTabsBySheet = new Map();
 
   async function waitForGsi(maxMs = 3000) {
     const start = Date.now();
@@ -389,10 +473,16 @@
     return true;
   }
 
-  async function ensureSignedIn() {
+  async function ensureSignedIn(opts = {}) {
+    const { interactive = true, forcePrompt = false } = opts;
     if (S.demoMode) return 'demo';
-    if (S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
+    if (!forcePrompt && S.accessToken && Date.now() < S.tokenExpiresAt - 45000) {
+      S.sessionExpired = false;
       return S.accessToken;
+    }
+    if (!interactive) {
+      S.sessionExpired = Boolean(S.user);
+      throw new Error('구글 로그인 세션이 만료되었습니다. 상단 [세션 재연결] 버튼을 눌러주세요.');
     }
     if (!S.cfg.clientId) {
       throw new Error('먼저 [연동] 탭의 고급 설정에 Google OAuth Client ID를 입력하세요.');
@@ -401,10 +491,12 @@
     if (!ready) {
       throw new Error('Google 로그인 라이브러리(accounts.google.com)를 불러오지 못했습니다. 기관 방화벽 또는 네트워크 연결을 확인하세요.');
     }
+    const hintEmail = (S.user?.email || S.cfg.loginHint || '').trim();
     return new Promise((resolve, reject) => {
       gisTokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: S.cfg.clientId,
         scope: OAUTH_SCOPES,
+        hint: hintEmail || undefined,
         callback: (resp) => {
           if (resp.error) {
             reject(new Error(resp.error_description || resp.error));
@@ -413,6 +505,8 @@
           S.authError = '';
           S.accessToken = resp.access_token;
           S.tokenExpiresAt = Date.now() + Number(resp.expires_in || 3500) * 1000;
+          S.sessionExpired = false;
+          saveSession();
           resolve(S.accessToken);
         },
         error_callback: (err) => {
@@ -426,20 +520,30 @@
           }
         },
       });
-      gisTokenClient.requestAccessToken({ prompt: S.user ? '' : 'consent' });
+      const reqOpts = { prompt: !forcePrompt && hintEmail ? '' : 'consent' };
+      if (hintEmail) reqOpts.hint = hintEmail;
+      gisTokenClient.requestAccessToken(reqOpts);
     });
   }
 
   async function gFetch(url, opts = {}) {
-    const token = await ensureSignedIn();
+    const { interactive = true, ...fetchOpts } = opts;
+    const token = await ensureSignedIn({ interactive });
     const res = await fetch(url, {
-      ...opts,
+      ...fetchOpts,
       headers: {
         Authorization: `Bearer ${token}`,
-        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(opts.headers || {}),
+        ...(fetchOpts.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(fetchOpts.headers || {}),
       },
     });
+    if (res.status === 401) {
+      S.accessToken = '';
+      S.tokenExpiresAt = 0;
+      S.sessionExpired = Boolean(S.user);
+      saveSession();
+      throw new Error('구글 로그인 세션이 만료되었습니다. [세션 재연결]을 눌러 다시 동기화하세요.');
+    }
     const text = await res.text();
     let json = {};
     try { json = text ? JSON.parse(text) : {}; } catch {}
@@ -452,6 +556,7 @@
 
   async function fetchUserInfo() {
     S.user = await gFetch('https://www.googleapis.com/oauth2/v2/userinfo');
+    saveSession();
   }
 
   async function fetchDriveSpreadsheets() {
@@ -467,8 +572,16 @@
     }
   }
 
-  async function ensureSheetTabs(sid, neededTabs) {
-    const meta = await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}?fields=properties.title,sheets.properties.title`);
+  async function ensureSheetTabs(sid, neededTabs, opts = {}) {
+    const { interactive = true } = opts;
+    const cachedSet = verifiedTabsBySheet.get(sid);
+    if (cachedSet && neededTabs.every((t) => cachedSet.has(t))) {
+      return cachedSet;
+    }
+    const meta = await gFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}?fields=properties.title,sheets.properties.title`,
+      { interactive }
+    );
     if (meta?.properties?.title && !S.cfg.sheetTitle) {
       S.cfg.sheetTitle = meta.properties.title;
       saveCfg(S.cfg);
@@ -478,27 +591,34 @@
     if (missing.length > 0) {
       await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}:batchUpdate`, {
         method: 'POST',
+        interactive,
         body: JSON.stringify({ requests: missing.map((t) => ({ addSheet: { properties: { title: t } } })) }),
       });
+      missing.forEach((t) => existing.add(t));
     }
+    verifiedTabsBySheet.set(sid, existing);
     return existing;
   }
 
-  async function readSheetValues(sid, rangeA1) {
+  async function readSheetValues(sid, rangeA1, opts = {}) {
     try {
-      const data = await gFetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(rangeA1)}`);
+      const data = await gFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(rangeA1)}`,
+        opts
+      );
       return data.values || [];
-    } catch {
+    } catch (err) {
+      if (String(err?.message || '').includes('세션이 만료')) throw err;
       return [];
     }
   }
 
-  async function writeSheetValues(sid, tabName, rows) {
+  async function writeSheetValues(sid, tabName, rows, opts = {}) {
     const clr = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1:Z3000`)}:clear`;
-    await gFetch(clr, { method: 'POST', body: '{}' });
+    await gFetch(clr, { method: 'POST', body: '{}', ...opts });
     if (!rows.length) return;
     const upd = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}/values/${encodeURIComponent(`${tabName}!A1`)}?valueInputOption=USER_ENTERED`;
-    await gFetch(upd, { method: 'PUT', body: JSON.stringify({ values: rows }) });
+    await gFetch(upd, { method: 'PUT', body: JSON.stringify({ values: rows }), ...opts });
   }
 
   // ==================== Parsing & Merging (Parity with PC Python) ====================
@@ -708,7 +828,7 @@
 
   // ==================== Full Refresh / Read-Before-Write Sync ====================
 
-  async function syncAllFromGoogle(silent = false) {
+  async function syncAllFromGoogle(silent = false, interactive = !silent) {
     if (S.demoMode) {
       S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
       if (!silent) showToast('체험 모드 데이터가 갱신되었습니다.', 'success');
@@ -716,28 +836,50 @@
       return;
     }
     if (!S.cfg.sheetId) {
-      showToast('먼저 [연동] 탭에서 통합 구글 시트를 선택하세요.', 'error');
-      S.activeTab = 'sync';
-      render();
+      if (!silent) {
+        showToast('먼저 [연동] 탭에서 통합 구글 시트를 선택하세요.', 'error');
+        S.activeTab = 'sync';
+        render();
+      }
       return;
     }
     S.busy = true;
     render();
     try {
       const sid = S.cfg.sheetId;
-      await ensureSheetTabs(sid, ['출결기록', '출결상세', '상담일지', '상담상세', '할일관리', '시간표']);
+      const gOpts = { interactive };
+      await ensureSheetTabs(sid, ['출결기록', '출결상세', '상담일지', '상담상세', '할일관리', '시간표'], gOpts);
       const [attRows, detRows, tdRows, cnRows, ttRows, admRows, lesRows] = await Promise.all([
-        readSheetValues(sid, '출결기록!A1:F300'),
-        readSheetValues(sid, '출결상세!A1:N3000'),
-        readSheetValues(sid, '할일관리!A1:G1500'),
-        readSheetValues(sid, '상담상세!A1:I2000'),
-        readSheetValues(sid, '시간표!A1:C100'),
-        readSheetValues(sid, '대입관리!A1:D300'),
-        readSheetValues(sid, '수업자료실!A1:C300'),
+        readSheetValues(sid, '출결기록!A1:F300', gOpts),
+        readSheetValues(sid, '출결상세!A1:N3000', gOpts),
+        readSheetValues(sid, '할일관리!A1:G1500', gOpts),
+        readSheetValues(sid, '상담상세!A1:I2000', gOpts),
+        readSheetValues(sid, '시간표!A1:C100', gOpts),
+        readSheetValues(sid, '대입관리!A1:D300', gOpts),
+        readSheetValues(sid, '수업자료실!A1:C300', gOpts),
       ]);
 
       S.students = parseStudentsFromAttendanceTab(attRows);
-      S.attMap = parseAttDetailRows(detRows);
+      const remoteAttMap = parseAttDetailRows(detRows);
+      // Preserve any queued/unsynced local attendance mutations over older remote rows
+      const queuedKeys = new Set(S.attQueue.map((q) => q.key));
+      for (const [k, v] of Object.entries(S.attMap)) {
+        if (queuedKeys.has(k) && (!remoteAttMap[k] || v.updatedAt >= remoteAttMap[k].updatedAt)) {
+          remoteAttMap[k] = v;
+        }
+      }
+      S.attMap = remoteAttMap;
+      // Mark all non-queued active records as synced
+      const nextSyncStates = {};
+      for (const [k, v] of Object.entries(S.attMap)) {
+        if (queuedKeys.has(k)) {
+          nextSyncStates[k] = S.syncStateByKey[k] || 'pending';
+        } else if (v.status !== 'deleted') {
+          nextSyncStates[k] = 'synced';
+        }
+      }
+      S.syncStateByKey = nextSyncStates;
+
       S.todos = parseTodoRows(tdRows);
       S.counseling = parseCounselingRows(cnRows);
       S.timetable = parseTimetableRows(ttRows);
@@ -750,7 +892,8 @@
         const tMin = new Date(Date.now() - 3 * 86400000).toISOString();
         const tMax = new Date(Date.now() + 90 * 86400000).toISOString();
         const calData = await gFetch(
-          `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(tMin)}&timeMax=${encodeURIComponent(tMax)}&singleEvents=true&orderBy=startTime&maxResults=40`
+          `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(tMin)}&timeMax=${encodeURIComponent(tMax)}&singleEvents=true&orderBy=startTime&maxResults=40`,
+          gOpts
         );
         S.calendarEvents = (calData.items || []).map((ev) => ({
           id: ev.id,
@@ -763,21 +906,63 @@
       }
 
       S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      if (S.attQueue.length === 0) S.attSyncStatus = 'synced';
+      S.attSyncLastAt = S.lastSyncAt;
+      saveDataCache();
       if (!silent) showToast(`구글 시트 동기화 완료 (학생 ${S.students.length}명)`, 'success');
+      if (S.attQueue.length > 0) scheduleAttendanceFlush(300);
     } catch (err) {
-      showToast(err.message, 'error');
+      if (!silent) showToast(err.message, 'error');
     } finally {
       S.busy = false;
       render();
     }
   }
 
-  async function saveAttendanceMutation(student, date, patchOrDelete) {
+  let attFlushTimer = null;
+  let attFlushRunning = false;
+  let attFlushRequestedAgain = false;
+
+  function applyAttendanceRecordToMap(targetMap, student, date, patchOrDelete, nowTs) {
+    const stKey = studentKeyOf(student);
+    const key = `${stKey}|${date}`;
+    if (patchOrDelete === 'delete') {
+      targetMap[key] = {
+        ...(targetMap[key] || {}),
+        date,
+        studentId: student.studentId,
+        number: String(student.number),
+        name: student.name,
+        updatedAt: nowTs,
+        status: 'deleted',
+      };
+    } else {
+      targetMap[key] = {
+        date,
+        studentId: student.studentId,
+        number: String(student.number),
+        name: student.name,
+        type: patchOrDelete.type,
+        reason: patchOrDelete.type === '보류' ? '보류' : patchOrDelete.reason,
+        recognitionSubType: patchOrDelete.reason === '출석인정' ? (patchOrDelete.recognitionSubType || '') : '',
+        isExperiential: patchOrDelete.reason === '출석인정' && patchOrDelete.recognitionSubType === '교외체험학습',
+        period: patchOrDelete.period || '',
+        note: (patchOrDelete.note || '').replace(/\n/g, ' ').trim(),
+        reportSubmitted: Boolean(patchOrDelete.reportSubmitted),
+        expReportSubmitted: Boolean(patchOrDelete.expReportSubmitted),
+        updatedAt: nowTs,
+        status: 'active',
+      };
+    }
+    return key;
+  }
+
+  function enqueueAttendanceMutation(student, date, patchOrDelete) {
     const stKey = studentKeyOf(student);
     const key = `${stKey}|${date}`;
     const nowTs = utcNowIso();
 
-    // Enforce monthly 1-time menstrual rule
+    // Enforce monthly 1-time menstrual rule immediately on frontend
     if (patchOrDelete !== 'delete') {
       const rec = patchOrDelete;
       if (rec.type !== '보류' && rec.reason === '출석인정' && rec.recognitionSubType === '생리') {
@@ -798,58 +983,131 @@
       }
     }
 
-    const applyToMap = (targetMap) => {
-      if (patchOrDelete === 'delete') {
-        targetMap[key] = {
-          ...(targetMap[key] || {}),
-          date,
-          studentId: student.studentId,
-          number: String(student.number),
-          name: student.name,
-          updatedAt: nowTs,
-          status: 'deleted',
-        };
-      } else {
-        targetMap[key] = {
-          date,
-          studentId: student.studentId,
-          number: String(student.number),
-          name: student.name,
-          type: patchOrDelete.type,
-          reason: patchOrDelete.type === '보류' ? '보류' : patchOrDelete.reason,
-          recognitionSubType: patchOrDelete.reason === '출석인정' ? (patchOrDelete.recognitionSubType || '') : '',
-          isExperiential: patchOrDelete.reason === '출석인정' && patchOrDelete.recognitionSubType === '교외체험학습',
-          period: patchOrDelete.period || '',
-          note: (patchOrDelete.note || '').replace(/\n/g, ' ').trim(),
-          reportSubmitted: Boolean(patchOrDelete.reportSubmitted),
-          expReportSubmitted: Boolean(patchOrDelete.expReportSubmitted),
-          updatedAt: nowTs,
-          status: 'active',
-        };
-      }
-    };
-
+    // 1. Optimistic local state update (instant UI response)
+    applyAttendanceRecordToMap(S.attMap, student, date, patchOrDelete, nowTs);
     if (S.demoMode) {
-      applyToMap(S.attMap);
+      S.syncStateByKey[key] = 'synced';
       S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      S.attSyncLastAt = S.lastSyncAt;
+      S.attSyncStatus = 'synced';
+      render();
+      showToast(`${student.name} 출결 반영 완료 (체험 모드)`, 'success');
+      return;
+    }
+
+    // 2. Coalesce into persistent background sync queue
+    const entry = {
+      key,
+      student: {
+        studentId: student.studentId,
+        number: student.number,
+        name: student.name,
+      },
+      date,
+      patchOrDelete: patchOrDelete === 'delete' ? 'delete' : { ...patchOrDelete },
+      updatedAt: nowTs,
+    };
+    S.attQueue = S.attQueue.filter((q) => q.key !== key);
+    S.attQueue.push(entry);
+    S.syncStateByKey[key] = 'pending';
+    S.attSyncStatus = 'pending';
+    S.attSyncError = '';
+    saveDataCache();
+    render();
+    scheduleAttendanceFlush(550);
+  }
+
+  function scheduleAttendanceFlush(delayMs = 550) {
+    clearTimeout(attFlushTimer);
+    attFlushTimer = setTimeout(() => {
+      flushAttendanceQueue({ interactive: false });
+    }, delayMs);
+  }
+
+  async function flushAttendanceQueue(opts = {}) {
+    const { interactive = false } = opts;
+    if (S.demoMode || S.attQueue.length === 0) return;
+    if (attFlushRunning) {
+      attFlushRequestedAgain = true;
+      return;
+    }
+    if (!S.cfg.sheetId) {
+      S.attSyncStatus = 'error';
+      S.attSyncError = '연결된 구글 시트가 없습니다. [연동] 탭에서 시트를 선택해 주세요.';
       render();
       return;
     }
 
-    const sid = S.cfg.sheetId;
-    await ensureSheetTabs(sid, ['출결기록', '출결상세']);
-    // Read-before-write merge so PC edits on other students are never overwritten
-    const remoteRows = await readSheetValues(sid, '출결상세!A1:N3000');
-    const mergedMap = parseAttDetailRows(remoteRows);
-    for (const [k, v] of Object.entries(S.attMap)) {
-      if (!mergedMap[k] || v.updatedAt > mergedMap[k].updatedAt) mergedMap[k] = v;
-    }
-    applyToMap(mergedMap);
-    await writeSheetValues(sid, '출결상세', buildAttDetailRows(mergedMap));
-    await writeSheetValues(sid, '출결기록', buildAttSummaryRows(S.students, mergedMap));
-    S.attMap = mergedMap;
-    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    attFlushRunning = true;
+    const batch = S.attQueue.map((q) => ({ ...q }));
+    const batchTsByKey = new Map(batch.map((q) => [q.key, q.updatedAt]));
+    batch.forEach((q) => { S.syncStateByKey[q.key] = 'syncing'; });
+    S.attSyncStatus = 'syncing';
+    S.attSyncError = '';
     render();
+
+    try {
+      const sid = S.cfg.sheetId;
+      const gOpts = { interactive };
+      await ensureSheetTabs(sid, ['출결기록', '출결상세'], gOpts);
+      // Single read-before-write merge for the entire batch
+      const remoteRows = await readSheetValues(sid, '출결상세!A1:N3000', gOpts);
+      const mergedMap = parseAttDetailRows(remoteRows);
+      for (const [k, v] of Object.entries(S.attMap)) {
+        if (!mergedMap[k] || v.updatedAt >= mergedMap[k].updatedAt) {
+          mergedMap[k] = v;
+        }
+      }
+      // Write detail and summary sheets in parallel to minimize latency
+      await Promise.all([
+        writeSheetValues(sid, '출결상세', buildAttDetailRows(mergedMap), gOpts),
+        writeSheetValues(sid, '출결기록', buildAttSummaryRows(S.students, mergedMap), gOpts),
+      ]);
+
+      // Remove only items whose updatedAt was not superseded by a newer tap while flushing
+      S.attQueue = S.attQueue.filter((q) => {
+        const flushedTs = batchTsByKey.get(q.key);
+        return !flushedTs || q.updatedAt !== flushedTs;
+      });
+      // Merge server map back while preserving any newer taps that arrived mid-flight
+      for (const q of S.attQueue) {
+        if (S.attMap[q.key]) mergedMap[q.key] = S.attMap[q.key];
+      }
+      S.attMap = mergedMap;
+      const stillQueued = new Set(S.attQueue.map((q) => q.key));
+      batch.forEach((q) => {
+        if (!stillQueued.has(q.key)) {
+          S.syncStateByKey[q.key] = 'synced';
+        }
+      });
+      const nowTime = new Date().toLocaleTimeString('ko-KR');
+      S.lastSyncAt = nowTime;
+      S.attSyncLastAt = nowTime;
+      S.attSyncStatus = S.attQueue.length > 0 ? 'pending' : 'synced';
+      S.attSyncError = '';
+      saveDataCache();
+      render();
+      const names = [...new Set(batch.map((q) => q.student?.name).filter(Boolean))];
+      const label = names.length === 1 ? `${names[0]} 출결` : `출결 ${batch.length}건`;
+      showToast(`✓ ${label} 구글 시트 동기화 완료`, 'success');
+    } catch (err) {
+      batch.forEach((q) => {
+        if (S.attQueue.some((x) => x.key === q.key)) {
+          S.syncStateByKey[q.key] = 'error';
+        }
+      });
+      S.attSyncStatus = 'error';
+      S.attSyncError = err?.message || '구글 시트 동기화 실패';
+      saveDataCache();
+      render();
+      showToast(`시트 반영 보류 (${S.attQueue.length}건): ${S.attSyncError}`, 'error');
+    } finally {
+      attFlushRunning = false;
+      if (attFlushRequestedAgain || (S.attQueue.length > 0 && S.attSyncStatus !== 'error')) {
+        attFlushRequestedAgain = false;
+        scheduleAttendanceFlush(250);
+      }
+    }
   }
 
   async function saveTodoMutation(mutator) {
@@ -871,6 +1129,7 @@
     await writeSheetValues(sid, '할일관리', buildTodoRows(mergedList));
     S.todos = mergedList;
     S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    saveDataCache();
     render();
   }
 
@@ -891,10 +1150,13 @@
     const mergedList = Object.values(byId);
     mutator(mergedList);
     mergedList.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    await writeSheetValues(sid, '상담상세', buildCounselingDetailRows(mergedList));
-    await writeSheetValues(sid, '상담일지', buildCounselingSummaryRows(S.students, mergedList));
+    await Promise.all([
+      writeSheetValues(sid, '상담상세', buildCounselingDetailRows(mergedList)),
+      writeSheetValues(sid, '상담일지', buildCounselingSummaryRows(S.students, mergedList)),
+    ]);
     S.counseling = mergedList;
     S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    saveDataCache();
     render();
   }
 
@@ -941,13 +1203,26 @@
       { id: 'demo_ev_2', title: '학급 회의', date: shiftDate(td, 5), time: '15:30' },
     ];
     S.mealsToday = [
-      { type: '중식', calories: '650.4 Kcal', menu: '잡곡밥\n김치찌개\n돈까스\n시금치나물\n깍두기\n요구르트' },
+      { type: '중식', calories: '650.4 Kcal', protein: '28.5g', menu: '잡곡밥\n김치찌개\n돈까스\n시금치나물\n깍두기\n요구르트' },
     ];
     S.mealsLoadedDate = td;
     S.lastSyncAt = '체험 모드';
     S.activeTab = 'home';
     showToast('체험 모드를 시작했습니다. (실제 구글 시트에는 저장되지 않습니다)', 'info');
     render();
+  }
+
+  function parseMealNutrition(ntrInfo) {
+    const raw = String(ntrInfo || '').replace(/<br\s*\/?>/gi, '\n');
+    const pick = (re) => {
+      const m = raw.match(re);
+      return m ? `${m[1]}g` : '';
+    };
+    return {
+      protein: pick(/단백질\s*(?:\(g\))?\s*[:：]\s*([\d.]+)/i),
+      carbs: pick(/탄수화물\s*(?:\(g\))?\s*[:：]\s*([\d.]+)/i),
+      fat: pick(/지방\s*(?:\(g\))?\s*[:：]\s*([\d.]+)/i),
+    };
   }
 
   async function fetchTodayMeals(force = false) {
@@ -972,11 +1247,17 @@
       }
       const data = await res.json();
       const rows = data?.mealServiceDietInfo?.[1]?.row || [];
-      S.mealsToday = rows.map((r) => ({
-        type: String(r.MMEAL_SC_NM || '중식').trim(),
-        calories: String(r.CAL_INFO || '').trim(),
-        menu: String(r.DDISH_NM || '').replace(/<br\s*\/?>/gi, '\n').trim(),
-      }));
+      S.mealsToday = rows.map((r) => {
+        const nutri = parseMealNutrition(r.NTR_INFO);
+        return {
+          type: String(r.MMEAL_SC_NM || '중식').trim(),
+          calories: String(r.CAL_INFO || '').trim(),
+          protein: nutri.protein,
+          carbs: nutri.carbs,
+          fat: nutri.fat,
+          menu: String(r.DDISH_NM || '').replace(/<br\s*\/?>/gi, '\n').trim(),
+        };
+      });
       S.mealStatus = S.mealsToday.length > 0 ? 'ok' : 'empty';
       if (S.activeTab === 'home') render();
     } catch {
@@ -1169,31 +1450,23 @@
       modalRoot.querySelector('#m-att-note').oninput = (e) => { form.note = e.target.value; };
 
       const delBtn = modalRoot.querySelector('#m-att-del');
-      if (delBtn) delBtn.onclick = async () => {
+      if (delBtn) delBtn.onclick = () => {
         if (!confirm(`${student.name} 학생의 ${date} 출결 기록을 삭제할까요?`)) return;
         try {
-          delBtn.disabled = true;
-          await saveAttendanceMutation(student, date, 'delete');
           modalRoot.innerHTML = '';
-          showToast('출결 기록을 삭제하고 시트에 반영했습니다.', 'info');
+          enqueueAttendanceMutation(student, date, 'delete');
         } catch (err) {
           showToast(err.message, 'error');
-          delBtn.disabled = false;
         }
       };
 
       const saveBtn = modalRoot.querySelector('#m-att-save');
-      saveBtn.onclick = async () => {
+      saveBtn.onclick = () => {
         try {
-          saveBtn.disabled = true;
-          saveBtn.textContent = '저장 중...';
-          await saveAttendanceMutation(student, date, form);
+          enqueueAttendanceMutation(student, date, form);
           modalRoot.innerHTML = '';
-          showToast(`${student.name} 출결 저장 및 시트 동기화 완료`, 'success');
         } catch (err) {
           showToast(err.message, 'error');
-          saveBtn.disabled = false;
-          saveBtn.textContent = '구글 시트에 저장';
         }
       };
     };
@@ -1201,6 +1474,67 @@
   }
 
   // ==================== Tab Renderers ====================
+
+  function renderAttSyncChip(stKey, date) {
+    if (S.demoMode) return '';
+    const key = `${stKey}|${date}`;
+    const st = S.syncStateByKey[key];
+    if (st === 'pending') return '<span class="m-sync-chip is-pending">⏳ 반영대기</span>';
+    if (st === 'syncing') return '<span class="m-sync-chip is-syncing">🔄 시트반영중</span>';
+    if (st === 'error') return '<span class="m-sync-chip is-err">⚠ 미반영</span>';
+    if (st === 'synced') return '<span class="m-sync-chip is-ok">✓ 시트됨</span>';
+    return '';
+  }
+
+  function renderSyncStatusBanner() {
+    if (S.demoMode) return '';
+    if (S.attSyncStatus === 'syncing') {
+      return `
+        <div class="m-sync-banner is-syncing">
+          <span>🔄 출결 ${S.attQueue.length}건을 구글 시트에 반영하는 중... (계속 입력 가능)</span>
+        </div>`;
+    }
+    if (S.attSyncStatus === 'pending' && S.attQueue.length > 0) {
+      return `
+        <div class="m-sync-banner is-pending">
+          <span>⏳ 구글 시트 반영 대기 ${S.attQueue.length}건 · 곧 자동 반영됩니다</span>
+          <button class="m-btn m-btn-sm m-btn-soft-amber" id="sync-flush-now">지금 반영</button>
+        </div>`;
+    }
+    if (S.attSyncStatus === 'error' && S.attQueue.length > 0) {
+      return `
+        <div class="m-sync-banner is-error">
+          <span style="min-width:0;flex:1;">⚠ 구글 시트 미반영 ${S.attQueue.length}건 (${esc(S.attSyncError || '네트워크/로그인 확인')})</span>
+          <button class="m-btn m-btn-sm m-btn-rose" id="sync-flush-now">다시 시도</button>
+        </div>`;
+    }
+    if (S.sessionExpired && S.user) {
+      return `
+        <div class="m-sync-banner is-auth">
+          <span>🔑 로그인 세션 만료 (${esc(S.user.email || S.user.name)}) · 캐시 보기 중</span>
+          <button class="m-btn m-btn-sm m-btn-primary" id="banner-reconnect-btn">원터치 재연결</button>
+        </div>`;
+    }
+    return '';
+  }
+
+  async function triggerPwaInstall() {
+    if (!S.deferredInstallPrompt) {
+      showToast(S.isIos ? 'Safari 하단 공유(↑) → [홈 화면에 추가]를 선택해 주세요.' : '브라우저 메뉴(⋮)에서 [앱 설치] 또는 [홈 화면에 추가]를 선택하세요.', 'info');
+      return;
+    }
+    try {
+      S.deferredInstallPrompt.prompt();
+      const choice = await S.deferredInstallPrompt.userChoice;
+      if (choice?.outcome === 'accepted') {
+        showToast('스마트 교무실 앱 설치를 시작합니다!', 'success');
+        S.deferredInstallPrompt = null;
+        render();
+      }
+    } catch {
+      showToast('브라우저 메뉴에서 [앱 설치]를 선택해 주세요.', 'info');
+    }
+  }
 
   function renderHomeTab() {
     const td = todayStr();
@@ -1259,19 +1593,25 @@
       if (!S.mealsToday || S.mealsToday.length === 0) {
         return '<div class="m-empty">오늘 등록된 급식이 없습니다. (주말·방학 또는 미등록)</div>';
       }
+      const renderMealNutri = (m) => `
+        <div class="m-wrap" style="gap:5px;">
+          <span class="m-pill" style="background:#d1fae5;color:#065f46;">${esc(m.type)}</span>
+          ${m.calories ? `<span class="m-nutri-pill m-nutri-cal">🔥 ${esc(m.calories)}</span>` : ''}
+          ${m.protein ? `<span class="m-nutri-pill m-nutri-pro">💪 단백질 ${esc(m.protein)}</span>` : ''}
+        </div>`;
       if (S.mealsToday.length === 1) {
         const m = S.mealsToday[0];
         const dishes = String(m.menu || '').split('\n').map((x) => x.trim()).filter(Boolean);
         return `
-          <div class="m-wrap"><span class="m-pill" style="background:#d1fae5;color:#065f46;">${esc(m.type)}</span>${m.calories ? `<span style="font-size:11.5px;color:#047857;font-weight:700;">${esc(m.calories)}</span>` : ''}</div>
+          ${renderMealNutri(m)}
           <div class="m-meal-grid">
             ${dishes.map((d) => `<div style="padding:6px 8px;background:#fff;border:1px solid #a7f3d0;border-radius:8px;font-size:11.5px;font-weight:600;color:#064e3b;">${esc(d)}</div>`).join('')}
           </div>`;
       }
       return S.mealsToday.map((m) => `
-        <div style="padding:8px 10px;background:#fff;border:1px solid #a7f3d0;border-radius:10px;font-size:12px;color:#064e3b;">
-          <strong>[${esc(m.type)}]</strong> ${m.calories ? `<span>(${esc(m.calories)})</span>` : ''}<br/>
-          <span style="white-space:pre-line;">${esc(m.menu)}</span>
+        <div style="padding:8px 10px;background:#fff;border:1px solid #a7f3d0;border-radius:10px;font-size:12px;color:#064e3b;display:flex;flex-direction:column;gap:5px;">
+          ${renderMealNutri(m)}
+          <span style="white-space:pre-line;line-height:1.5;">${esc(m.menu)}</span>
         </div>`).join('');
     };
 
@@ -1324,8 +1664,11 @@
           : todayRecs.map((r) => `
             <div class="m-student-item has-rec" data-mh-att="${esc(r.studentId || r.name)}" style="cursor:pointer;">
               <div>
-                <strong>${esc(pad2(r.number))} ${esc(r.name)}</strong>
-                ${r.period ? `<span style="font-size:11.5px;color:#64748b;"> (${esc(r.period)})</span>` : ''}
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                  <strong>${esc(pad2(r.number))} ${esc(r.name)}</strong>
+                  ${renderAttSyncChip(r.studentId || r.number || r.name, td)}
+                </div>
+                ${r.period ? `<span style="font-size:11.5px;color:#64748b;">(${esc(r.period)})</span>` : ''}
                 ${r.note ? `<div style="font-size:11px;color:#475569;">${esc(r.note)}</div>` : ''}
               </div>
               <span class="m-pill badge-${esc(r.type)}">${esc(r.type)}·${esc(r.reason)}</span>
@@ -1476,27 +1819,32 @@
       <div class="m-card">
         <div class="m-row">
           <strong style="font-size:14px;">학생 출결 입력 · 수정 (${esc(formatDateDay(S.selectedDate))})</strong>
-          <span style="font-size:11px;color:#64748b;">학생을 터치해 입력</span>
+          ${!S.demoMode && S.attQueue.length === 0 && S.attSyncLastAt
+            ? `<span class="m-sync-chip is-ok">✓ 시트 동기화됨 ${esc(S.attSyncLastAt)}</span>`
+            : '<span style="font-size:11px;color:#64748b;">학생을 터치해 빠른 입력</span>'}
         </div>
         ${S.students.length === 0
           ? '<div class="m-empty">불러온 명렬표가 없습니다.<br/>[연동] 탭에서 구글 로그인 후 통합 시트를 선택해 주세요.</div>'
           : filteredStudents.length === 0
           ? '<div class="m-empty">해당 조건에 맞는 학생이 없습니다.</div>'
           : filteredStudents.map((st) => {
+              const stKey = studentKeyOf(st);
               const rec = byStudentOnDate[st.studentId] || byStudentOnDate[st.name];
+              const syncChip = rec ? renderAttSyncChip(stKey, S.selectedDate) : (S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'pending' || S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'syncing' ? renderAttSyncChip(stKey, S.selectedDate) : '');
               return `
-                <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(studentKeyOf(st))}" style="cursor:pointer;">
+                <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(stKey)}" style="cursor:pointer;">
                   <div style="min-width:0;flex:1;">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                       <strong>${esc(pad2(st.number))} ${esc(st.name)}</strong>
                       ${rec ? `<span class="m-pill badge-${esc(rec.type)}">${esc(rec.type)}·${esc(rec.reason)}${rec.recognitionSubType ? `(${esc(rec.recognitionSubType)})` : ''}</span>` : '<span style="font-size:11.5px;color:#94a3b8;">정상 출석</span>'}
                       ${rec && isDocRequired(rec) ? `<span class="m-pill" style="background:${rec.reportSubmitted ? '#d1fae5' : '#ffe4e6'};color:${rec.reportSubmitted ? '#065f46' : '#be123c'};">${rec.reportSubmitted ? '서류✓' : '서류미제출'}</span>` : ''}
+                      ${syncChip}
                     </div>
                     ${rec && (rec.period || rec.note) ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">${esc(rec.period)}${rec.note ? ` · ${esc(rec.note)}` : ''}</div>` : ''}
                   </div>
                   <div class="m-wrap" style="flex-shrink:0;" onclick="event.stopPropagation()">
                     ${st.parentPhone ? `<a class="m-btn m-btn-sm" href="tel:${esc(st.parentPhone)}" title="보호자 전화">📞</a>` : ''}
-                    <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(studentKeyOf(st))}">${rec ? '수정' : '입력'}</button>
+                    <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(stKey)}">${rec ? '수정' : '입력'}</button>
                   </div>
                 </div>`;
             }).join('')}
@@ -1765,12 +2113,23 @@
           </div>` : ''}
       </div>
 
-      <div class="m-card">
-        <strong style="font-size:14px;">📱 스마트폰 앱처럼 쓰기 (홈 화면에 추가)</strong>
+      <div class="m-card" style="background:#f8fafc;">
+        <div class="m-row">
+          <strong style="font-size:14px;">📲 스마트폰 앱으로 설치하기 (PWA)</strong>
+          ${S.isStandalone
+            ? '<span class="m-pill" style="background:#d1fae5;color:#065f46;">✓ 앱 설치됨</span>'
+            : S.deferredInstallPrompt
+            ? '<button class="m-btn m-btn-sm m-btn-primary" id="pwa-install-card-btn">📲 지금 앱 설치</button>'
+            : '<span class="m-pill" style="background:#e0f2fe;color:#0369a1;">PWA 지원</span>'}
+        </div>
         <div style="font-size:12px;color:#475569;line-height:1.6;">
-          • <strong>안드로이드 (Chrome)</strong>: 우측 상단 <code>⋮</code> → <strong>홈 화면에 추가</strong><br/>
-          • <strong>아이폰 (Safari)</strong>: 하단 <strong>공유(↑)</strong> → <strong>홈 화면에 추가</strong><br/>
-          • <strong>Google Cloud 필수 설정</strong>: OAuth 클라이언트 → <code>승인된 자바스크립트 원본</code>에 현재 주소(<code>${esc(window.location.origin)}</code>)를 추가해 주세요.
+          ${S.isStandalone
+            ? '현재 홈 화면에 설치된 <strong>독립 앱(PWA) 모드</strong>로 실행 중입니다. 새로고침·재실행 시 로그인과 최근 데이터가 자동 유지됩니다.'
+            : S.deferredInstallPrompt
+            ? '위 <strong>[📲 지금 앱 설치]</strong> 버튼을 누르면 스마트폰 홈 화면에 앱 아이콘이 생성되어 일반 앱처럼 전체화면으로 바로 실행됩니다.'
+            : `• <strong>안드로이드 (Chrome / Edge)</strong>: 우측 상단 <code>⋮</code> → <strong>앱 설치</strong> 또는 <strong>홈 화면에 추가</strong><br/>
+               • <strong>아이폰 (Safari)</strong>: 하단 <strong>공유(↑)</strong> → <strong>홈 화면에 추가</strong>`}
+          <br/>• <strong>Google Cloud 필수 설정</strong>: OAuth 클라이언트 → <code>승인된 자바스크립트 원본</code>에 현재 주소(<code>${esc(window.location.origin)}</code>)를 추가해 주세요.
         </div>
       </div>`;
   }
@@ -1787,6 +2146,15 @@
       S.activeTab === 'schedule' ? renderScheduleTab() :
       renderSyncTab();
 
+    const syncBtnLabel = S.busy
+      ? '동기화중...'
+      : S.sessionExpired && signedIn
+      ? '🔑 재연결'
+      : signedIn
+      ? '↻ 동기화'
+      : '구글 로그인';
+    const syncBtnCls = S.sessionExpired && signedIn ? 'm-btn-soft-amber' : signedIn ? 'm-btn-soft-sky' : 'm-btn-primary';
+
     root.innerHTML = `
       <div class="m-shell">
         <header class="m-topbar">
@@ -1797,10 +2165,15 @@
               <div class="m-brand-sub">${signedIn ? `${esc(S.cfg.sheetTitle || '시트 미선택')} · ${S.lastSyncAt ? `동기화 ${esc(S.lastSyncAt)}` : '대기'}` : '구글 시트 양방향 연동'}</div>
             </div>
           </div>
-          <button class="m-btn m-btn-sm ${signedIn ? 'm-btn-soft-sky' : 'm-btn-primary'}" id="top-sync-btn" ${S.busy ? 'disabled' : ''}>
-            ${S.busy ? '동기화중...' : signedIn ? '↻ 동기화' : '구글 로그인'}
-          </button>
+          <div class="m-wrap" style="flex-shrink:0;gap:5px;">
+            ${!S.isStandalone && S.deferredInstallPrompt ? '<button class="m-btn m-btn-sm m-btn-soft-emerald" id="pwa-install-btn">📲 설치</button>' : ''}
+            <button class="m-btn m-btn-sm ${syncBtnCls}" id="top-sync-btn" ${S.busy ? 'disabled' : ''}>
+              ${syncBtnLabel}
+            </button>
+          </div>
         </header>
+
+        ${renderSyncStatusBanner()}
 
         <main class="m-main">${body}</main>
 
@@ -1826,8 +2199,15 @@
       b.onclick = () => { S.activeTab = b.dataset.mtab; render(); window.scrollTo(0, 0); };
     });
 
+    const pwaTopBtn = root.querySelector('#pwa-install-btn');
+    if (pwaTopBtn) pwaTopBtn.onclick = triggerPwaInstall;
+    const syncFlushBtn = root.querySelector('#sync-flush-now');
+    if (syncFlushBtn) syncFlushBtn.onclick = () => flushAttendanceQueue({ interactive: true });
+    const reconnBtn = root.querySelector('#banner-reconnect-btn');
+    if (reconnBtn) reconnBtn.onclick = handleGoogleLogin;
+
     root.querySelector('#top-sync-btn').onclick = async () => {
-      if (!signedIn) {
+      if (!signedIn || S.sessionExpired) {
         if (!S.cfg.clientId) {
           S.activeTab = 'sync';
           render();
@@ -1836,7 +2216,8 @@
         }
         await handleGoogleLogin();
       } else {
-        await syncAllFromGoogle(false);
+        if (S.attQueue.length > 0) await flushAttendanceQueue({ interactive: true });
+        await syncAllFromGoogle(false, true);
       }
     };
 
@@ -1861,8 +2242,9 @@
       await fetchUserInfo();
       await fetchDriveSpreadsheets();
       if (S.cfg.sheetId) {
-        S.activeTab = 'home';
-        await syncAllFromGoogle(false);
+        if (S.activeTab === 'sync') S.activeTab = 'home';
+        if (S.attQueue.length > 0) await flushAttendanceQueue({ interactive: false });
+        await syncAllFromGoogle(false, true);
         fetchTodayMeals();
       } else {
         showToast('로그인 완료! 통합 구글 시트를 선택하세요.', 'success');
@@ -1927,18 +2309,15 @@
         };
       });
       root.querySelectorAll('[data-mark-rep]').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => {
           const [stId, dt] = b.dataset.markRep.split('|');
           const st = S.students.find((s) => s.studentId === stId || s.name === stId);
           const rec = S.attMap[`${studentKeyOf(st)}|${dt}`];
           if (!st || !rec) return;
           try {
-            b.disabled = true;
-            await saveAttendanceMutation(st, dt, { ...rec, reportSubmitted: true });
-            showToast(`${st.name} 서류 제출 완료 처리됨`, 'success');
+            enqueueAttendanceMutation(st, dt, { ...rec, reportSubmitted: true });
           } catch (err) {
             showToast(err.message, 'error');
-            b.disabled = false;
           }
         };
       });
@@ -2070,13 +2449,26 @@
           try { window.google.accounts.oauth2.revoke(S.accessToken); } catch {}
         }
         S.accessToken = '';
+        S.tokenExpiresAt = 0;
         S.user = null;
+        S.sessionExpired = false;
         S.demoMode = false;
         S.students = [];
         S.attMap = {};
+        S.todos = [];
+        S.counseling = [];
+        S.attQueue = [];
+        S.syncStateByKey = {};
+        S.attSyncStatus = 'idle';
+        S.cfg.loginHint = '';
+        saveCfg(S.cfg);
+        clearSessionStorage();
+        verifiedTabsBySheet.clear();
         showToast('로그아웃했습니다.', 'info');
         render();
       };
+      const pwaCardBtn = root.querySelector('#pwa-install-card-btn');
+      if (pwaCardBtn) pwaCardBtn.onclick = triggerPwaInstall;
       const copyOri = root.querySelector('#sy-copy-origin');
       if (copyOri) copyOri.onclick = async () => {
         try { await navigator.clipboard.writeText(window.location.origin); showToast('원본 주소를 복사했습니다.', 'success'); }
@@ -2127,7 +2519,30 @@
     }
   }
 
-  // Initial route: bootstrap public config quietly when previewing on localhost
+  // PWA Install & Service Worker Wiring
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    S.deferredInstallPrompt = e;
+    render();
+  });
+  window.addEventListener('appinstalled', () => {
+    S.deferredInstallPrompt = null;
+    S.isStandalone = true;
+    showToast('스마트 교무실 모바일 앱이 설치되었습니다!', 'success');
+    render();
+  });
+  window.addEventListener('online', () => {
+    if (S.attQueue.length > 0 && S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
+      scheduleAttendanceFlush(400);
+    }
+  });
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+
+  // Initial route: restore cached Google session & bootstrap public config quietly
   async function bootstrap() {
     if (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
       try {
@@ -2153,6 +2568,14 @@
     }
     fetchTodayMeals(true);
     render();
+
+    // Auto-resume active session on refresh with zero login prompt
+    if (S.user && S.accessToken && Date.now() < S.tokenExpiresAt - 60000 && S.cfg.sheetId) {
+      if (S.attQueue.length > 0) {
+        await flushAttendanceQueue({ interactive: false });
+      }
+      await syncAllFromGoogle(true, false);
+    }
   }
   bootstrap();
 })();

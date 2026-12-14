@@ -471,3 +471,46 @@ html, body {
   color: var(--muted);
   font-weight: 700;
 }
+
+.m-sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 800;
+  border-bottom: 1px solid var(--border);
+}
+.m-sync-banner.is-pending { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+.m-sync-banner.is-syncing { background: #f0f9ff; color: #0369a1; border-color: #bae6fd; }
+.m-sync-banner.is-synced { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+.m-sync-banner.is-error { background: #fff1f2; color: #be123c; border-color: #fecdd3; }
+.m-sync-banner.is-auth { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+
+.m-sync-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+.m-sync-chip.is-pending { background: #fef3c7; color: #92400e; }
+.m-sync-chip.is-syncing { background: #e0f2fe; color: #0369a1; }
+.m-sync-chip.is-ok { background: #d1fae5; color: #065f46; }
+.m-sync-chip.is-err { background: #ffe4e6; color: #be123c; }
+
+.m-nutri-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+}
+.m-nutri-cal { background: #fef3c7; color: #92400e; }
+.m-nutri-pro { background: #dbeafe; color: #1d4ed8; }
