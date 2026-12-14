@@ -679,3 +679,64 @@ html, body {
   gap: 6px;
   font-size: 12px;
 }
+
+.m-sms-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.m-sms-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.m-sms-chip.is-on {
+  background: var(--sky);
+  border-color: var(--sky);
+  color: #fff;
+}
+
+.m-sms-chip.is-custom {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+  color: #5b21b6;
+}
+
+.m-sms-chip.is-custom.is-on {
+  background: var(--indigo);
+  border-color: var(--indigo);
+  color: #fff;
+}
+
+.m-sms-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.m-sms-chip.is-on .m-sms-tag {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+.m-sms-editor-box {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}

@@ -37,10 +37,19 @@
   };
   const DEFAULT_SMS_TEMPLATES = {
     parent: '안녕하세요. {학생이름} 학생이 등교하지 않아 연락드립니다. 회신 부탁드립니다.',
+    student: '어디냐',
     earlyLeaveParent: '{학생이름} 학생 {사유} 조퇴하였습니다.',
     holdParent: '안녕하세요, {학생이름} 학생 출결 확인 부탁드립니다.',
+    holdStudent: '어디냐',
     docMissingParent: '안녕하세요, {학생이름} 학생({날짜} {사유}) 결석 신고서 제출 부탁드립니다.',
+    docMissingStudent: '결석 신고서 아직 안 들어왔다, 부모님께 바로 말씀드려.',
   };
+  const AUTO_SMS_ITEMS = [
+    { key: 'docMissingParent', studentKey: 'docMissingStudent', label: '자동·미제출' },
+    { key: 'holdParent', studentKey: 'holdStudent', label: '자동·보류' },
+    { key: 'earlyLeaveParent', studentKey: '', label: '자동·조퇴' },
+    { key: 'parent', studentKey: 'student', label: '자동·출결안내' },
+  ];
   const QUICK_ATT_PRESETS = [
     { id: 'sick_late', label: '질병지각', cls: 'q-amber', build: () => ({ type: '지각', reason: '질병', recognitionSubType: '', period: autoPeriodForNow('지각', DAY_PERIODS), note: '몸살', reportSubmitted: false, expReportSubmitted: false }) },
     { id: 'unexc_late', label: '미인정지각', cls: 'q-orange', build: () => ({ type: '지각', reason: '미인정', recognitionSubType: '', period: autoPeriodForNow('지각', DAY_PERIODS), note: '태만', reportSubmitted: false, expReportSubmitted: false }) },
@@ -102,6 +111,46 @@
     if (!clean) return '#';
     const sep = isIosBrowser ? '&' : '?';
     return `sms:${clean}${sep}body=${encodeURIComponent(String(body || ''))}`;
+  }
+
+  function buildGroupSmsHref(phones, body) {
+    const cleanList = Array.from(new Set(
+      (phones || []).map((p) => String(p || '').replace(/[^\d+]/g, '')).filter((p) => p.length >= 7)
+    ));
+    if (!cleanList.length) return '#';
+    const sep = isIosBrowser ? '&' : '?';
+    return `sms:${cleanList.join(',')}${sep}body=${encodeURIComponent(String(body || ''))}`;
+  }
+
+  function mergeCustomSmsLists(localList, remoteList) {
+    const byId = {};
+    const apply = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const id = String(item.id || '').trim();
+        if (!id) continue;
+        const norm = {
+          id,
+          title: String(item.title || '').trim(),
+          target: String(item.target || 'parent').trim() || 'parent',
+          body: String(item.body || ''),
+          updatedAt: String(item.updatedAt || '1970-01-01T00:00:00Z'),
+          status: String(item.status || 'active').toLowerCase() === 'deleted' ? 'deleted' : 'active',
+        };
+        const prev = byId[id];
+        if (!prev || parseTsEpoch(norm.updatedAt) >= parseTsEpoch(prev.updatedAt)) {
+          byId[id] = norm;
+        }
+      }
+    };
+    apply(localList);
+    apply(remoteList);
+    return Object.values(byId).sort((a, b) => parseTsEpoch(b.updatedAt) - parseTsEpoch(a.updatedAt));
+  }
+
+  function getActiveCustomSmsList() {
+    return (S.customSmsList || []).filter((x) => x && x.status !== 'deleted');
   }
 
   function defaultPeriodForType(type, list = DAY_PERIODS) {
@@ -436,6 +485,7 @@
         neisSchedSchoolKey: S.neisSchedSchoolKey,
         sheetPeriodTimes: S.sheetPeriodTimes,
         sheetSmsTemplates: S.sheetSmsTemplates,
+        customSmsList: S.customSmsList,
         admissions: S.admissions,
         lessons: S.lessons,
         calendarEvents: S.calendarEvents,
@@ -481,6 +531,7 @@
     window.matchMedia?.('(display-mode: standalone)')?.matches || window.navigator?.standalone === true
   );
   const isIosBrowser = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+  const isAndroidBrowser = /android/i.test(navigator.userAgent || '');
 
   const S = {
     cfg: initialCfg,
@@ -519,10 +570,12 @@
     cnSearch: '',
     cnStudentKey: '',
     cnPickerOpen: false,
+    cnDraft: '',
     voiceListening: false,
     voiceInterim: '',
     sheetPeriodTimes: savedCache.sheetPeriodTimes && typeof savedCache.sheetPeriodTimes === 'object' ? savedCache.sheetPeriodTimes : null,
     sheetSmsTemplates: savedCache.sheetSmsTemplates && typeof savedCache.sheetSmsTemplates === 'object' ? savedCache.sheetSmsTemplates : null,
+    customSmsList: Array.isArray(savedCache.customSmsList) ? savedCache.customSmsList : [],
     neisSchoolEvents: Array.isArray(savedCache.neisSchoolEvents) ? savedCache.neisSchoolEvents : [],
     neisSchedSchoolKey: String(savedCache.neisSchedSchoolKey || ''),
     ttDay: (() => {
@@ -980,6 +1033,15 @@
         } catch {}
         return;
       }
+      if (k === '__사용자문자__') {
+        try {
+          const parsed = JSON.parse(String(r[1] || '[]'));
+          if (Array.isArray(parsed)) {
+            S.customSmsList = mergeCustomSmsLists(S.customSmsList, parsed);
+          }
+        } catch {}
+        return;
+      }
       const sem = String(r[3] || '').trim() === '2' ? '2' : (String(r[3] || '').trim() === '1' ? '1' : '1');
       const nk = normTimetableKey(k);
       bySem[sem][nk] = { teacher: String(r[1] || '').trim(), classSubj: String(r[2] || '').trim() };
@@ -1085,6 +1147,43 @@
     } finally {
       S.busy = false;
       render();
+    }
+  }
+
+  async function syncCustomSmsToSheet(opts = {}) {
+    saveDataCache();
+    if (S.demoMode || !S.cfg.sheetId || !S.user) {
+      return { synced: false, localOnly: true };
+    }
+    const gOpts = { interactive: opts.interactive !== false };
+    try {
+      const sid = S.cfg.sheetId;
+      await ensureSheetTabs(sid, ['시간표'], gOpts);
+      const rawRows = await readSheetValues(sid, '시간표!A1:D300', gOpts);
+      const rows = Array.isArray(rawRows) && rawRows.length > 0
+        ? rawRows.map((r) => [...r])
+        : [['요일_교시', '내 시간표', '학급 시간표', '학기']];
+      let foundIdx = -1;
+      for (let i = 0; i < rows.length; i++) {
+        if (String(rows[i]?.[0] || '').trim() === '__사용자문자__') {
+          foundIdx = i;
+          try {
+            const remoteList = JSON.parse(String(rows[i]?.[1] || '[]'));
+            if (Array.isArray(remoteList)) {
+              S.customSmsList = mergeCustomSmsLists(S.customSmsList, remoteList);
+            }
+          } catch {}
+          break;
+        }
+      }
+      const nextRow = ['__사용자문자__', JSON.stringify(S.customSmsList), '', ''];
+      if (foundIdx >= 0) rows[foundIdx] = nextRow;
+      else rows.push(nextRow);
+      await writeSheetValues(sid, '시간표', rows, gOpts);
+      saveDataCache();
+      return { synced: true };
+    } catch (err) {
+      return { synced: false, error: err?.message || '시트 동기화 실패' };
     }
   }
 
@@ -1386,6 +1485,10 @@
     S.mealsToday = [
       { type: '중식', calories: '650.4 Kcal', protein: '28.5g', menu: '잡곡밥\n김치찌개\n돈까스\n시금치나물\n깍두기\n요구르트' },
     ];
+    S.customSmsList = [
+      { id: 'demo_csms_1', title: '생활교육(징계) 안내', target: 'parent', body: '안녕하세요. {학생이름} 학생 교내 생활교육 절차 안내드립니다. 통화 가능하신 시간에 회신 부탁드립니다.', updatedAt: utcNowIso(), status: 'active' },
+      { id: 'demo_csms_2', title: '학급 공지', target: 'group', body: '[학급 공지] 내일 1교시 전까지 가정통신문 회신서 제출 바랍니다.', updatedAt: utcNowIso(), status: 'active' },
+    ];
     S.mealsLoadedDate = td;
     S.lastSyncAt = '체험 모드';
     S.activeTab = 'home';
@@ -1685,10 +1788,10 @@
 
             ${student.parentPhone || student.studentPhone ? `
               <div class="m-wrap">
-                ${student.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(student.parentPhone)}">📞 보호자 전화</a>
-                  <a class="m-btn m-btn-sm m-btn-soft-indigo" href="sms:${esc(student.parentPhone)}">✉️ 보호자 문자</a>` : ''}
+                ${student.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(student.parentPhone)}">📞 보호자 전화</a>` : ''}
                 ${student.studentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-emerald" href="tel:${esc(student.studentPhone)}">📞 학생 전화</a>` : ''}
-              </div>` : ''}
+                <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="m-att-open-sms">✉️ 안내 문자</button>
+              </div>` : `<div class="m-wrap"><button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="m-att-open-sms">✉️ 안내 문자 · 복사</button></div>`}
 
             <div>
               <div style="font-size:11.5px;font-weight:800;margin-bottom:5px;color:#475569;">1. 출결 구분</div>
@@ -1748,6 +1851,19 @@
 
       modalRoot.querySelector('#m-att-close').onclick = () => { modalRoot.innerHTML = ''; };
       modalRoot.querySelector('#m-att-bg').onclick = (e) => { if (e.target.id === 'm-att-bg') modalRoot.innerHTML = ''; };
+      const attSmsBtn = modalRoot.querySelector('#m-att-open-sms');
+      if (attSmsBtn) attSmsBtn.onclick = () => {
+        const ctxRec = {
+          date,
+          type: form.type,
+          reason: form.type === '보류' ? '보류' : form.reason,
+          period: form.period,
+          reportSubmitted: form.reportSubmitted,
+          status: 'active',
+        };
+        const autoKey = form.type === '보류' ? 'holdParent' : form.type === '조퇴' ? 'earlyLeaveParent' : (isDocRequired(ctxRec) && !form.reportSubmitted) ? 'docMissingParent' : 'parent';
+        openSmsComposerModal({ mode: 'single', student, record: ctxRec, date, defaultAutoKey: autoKey });
+      };
       modalRoot.querySelectorAll('[data-mt]').forEach((b) => {
         b.onclick = () => {
           const nextType = b.dataset.mt;
@@ -1821,6 +1937,393 @@
       };
     };
     drawSheet();
+  }
+
+  function pickDefaultAutoSmsKey(rec) {
+    if (!rec || rec.status === 'deleted') return '';
+    if (rec.type === '보류') return 'holdParent';
+    if (rec.type === '조퇴') return 'earlyLeaveParent';
+    if (isDocRequired(rec) && !rec.reportSubmitted) return 'docMissingParent';
+    return 'parent';
+  }
+
+  function openSmsComposerModal(opts = {}) {
+    const mode = opts.mode === 'group' ? 'group' : 'single';
+    const student = opts.student || null;
+    const record = opts.record || null;
+    const dateStr = String(opts.date || record?.date || S.selectedDate || todayStr());
+    const autoRecommendedKey = opts.defaultAutoKey !== undefined ? opts.defaultAutoKey : pickDefaultAutoSmsKey(record);
+
+    const parentPhonesAll = Array.from(new Set(
+      S.students.map((s) => String(s.parentPhone || '').replace(/[^\d+]/g, '')).filter((p) => p.length >= 7)
+    ));
+    const studentPhonesAll = Array.from(new Set(
+      S.students.map((s) => String(s.studentPhone || '').replace(/[^\d+]/g, '')).filter((p) => p.length >= 7)
+    ));
+
+    const ctx = {
+      name: mode === 'single' ? (student?.name || '') : '학생',
+      date: dateStr.slice(5),
+      type: record?.type || '',
+      reason: record?.reason || '',
+      period: record?.period || '',
+    };
+
+    const resolveAutoBody = (autoKey, recipientKind) => {
+      const tpls = getActiveSmsTemplates();
+      const item = AUTO_SMS_ITEMS.find((x) => x.key === autoKey);
+      let raw = tpls[autoKey] || tpls.parent || '';
+      if (recipientKind === 'student' && item?.studentKey && tpls[item.studentKey]) {
+        raw = tpls[item.studentKey];
+      }
+      return renderSmsTemplate(raw, ctx);
+    };
+
+    const activeCustoms0 = getActiveCustomSmsList();
+    let recipient = mode === 'group'
+      ? (parentPhonesAll.length > 0 ? 'allParents' : studentPhonesAll.length > 0 ? 'allStudents' : 'copyOnly')
+      : (student?.parentPhone ? 'parent' : student?.studentPhone ? 'student' : 'parent');
+
+    let selectedKind = 'auto';
+    let selectedId = autoRecommendedKey || 'parent';
+    if (mode === 'group') {
+      if (activeCustoms0.length > 0) {
+        selectedKind = 'custom';
+        selectedId = activeCustoms0[0].id;
+      } else {
+        selectedKind = 'blank';
+        selectedId = '';
+      }
+    } else if (!autoRecommendedKey && activeCustoms0.length > 0) {
+      selectedKind = 'custom';
+      selectedId = activeCustoms0[0].id;
+    }
+
+    const computeBody = () => {
+      if (selectedKind === 'auto') return resolveAutoBody(selectedId, recipient);
+      if (selectedKind === 'custom') {
+        const found = getActiveCustomSmsList().find((x) => x.id === selectedId);
+        return found ? renderSmsTemplate(found.body, ctx) : '';
+      }
+      return '';
+    };
+
+    let bodyText = computeBody();
+    let editorMode = opts.openAddForm ? 'new' : null; // null | 'new' | 'edit'
+    let editDraft = { id: '', title: '', target: mode === 'group' ? 'group' : 'parent', body: '' };
+    let syncingSms = false;
+
+    try { window.history.pushState({ stsModal: true, tab: S.activeTab }, ''); } catch {}
+
+    const drawSmsModal = () => {
+      const customs = getActiveCustomSmsList();
+      const selectedCustom = selectedKind === 'custom' ? customs.find((c) => c.id === selectedId) : null;
+
+      let targetHref = '#';
+      let canSendSms = false;
+      let sendBtnLabel = '✉️ 문자 앱 열기';
+      if (mode === 'single') {
+        const phone = recipient === 'student' ? (student?.studentPhone || '') : (student?.parentPhone || '');
+        if (phone && phone.replace(/[^\d+]/g, '').length >= 7) {
+          canSendSms = true;
+          targetHref = buildSmsHref(phone, bodyText);
+          sendBtnLabel = `✉️ ${recipient === 'student' ? '학생' : '보호자'} 문자 앱 열기`;
+        } else {
+          sendBtnLabel = '전화번호 없음 (복사 이용)';
+        }
+      } else if (recipient === 'allParents') {
+        if (parentPhonesAll.length > 0) {
+          canSendSms = true;
+          targetHref = buildGroupSmsHref(parentPhonesAll, bodyText);
+          sendBtnLabel = `✉️ 단체 문자 (${parentPhonesAll.length}명)`;
+        } else {
+          sendBtnLabel = '등록된 보호자 번호 없음';
+        }
+      } else if (recipient === 'allStudents') {
+        if (studentPhonesAll.length > 0) {
+          canSendSms = true;
+          targetHref = buildGroupSmsHref(studentPhonesAll, bodyText);
+          sendBtnLabel = `✉️ 단체 문자 (${studentPhonesAll.length}명)`;
+        } else {
+          sendBtnLabel = '등록된 학생 번호 없음';
+        }
+      } else {
+        canSendSms = false;
+        sendBtnLabel = '복사 전용 모드';
+      }
+
+      const targetBadgeLabel = (t) => (t === 'group' ? '단체' : t === 'student' ? '학생' : '보호자');
+
+      modalRoot.innerHTML = `
+        <div class="m-sheet-backdrop" id="m-sms-bg">
+          <div class="m-sheet-modal">
+            <div class="m-row">
+              <div>
+                <strong style="font-size:15.5px;">${mode === 'group' ? '📢 학급 단체 공지 · 문자' : `✉️ ${esc(pad2(student?.number || ''))}번 ${esc(student?.name || '')} 안내 문자`}</strong>
+                <div style="font-size:11.5px;color:#64748b;">
+                  ${mode === 'group'
+                    ? `우리 반 전체 ${S.students.length}명 · 보호자 ${parentPhonesAll.length}명 · 학생 ${studentPhonesAll.length}명`
+                    : `${esc(formatDateDay(dateStr))}${record ? ` · ${esc(record.type)}(${esc(record.reason)})` : ' · 일반 안내'}`}
+                </div>
+              </div>
+              <button type="button" class="m-btn m-btn-sm" id="m-sms-close">닫기</button>
+            </div>
+
+            <div>
+              <div style="font-size:11.5px;font-weight:800;color:#475569;margin-bottom:5px;">1. 받는 사람</div>
+              <div class="m-wrap" style="gap:5px;">
+                ${mode === 'single' ? `
+                  <button type="button" class="m-btn m-btn-sm ${recipient === 'parent' ? 'm-btn-primary' : ''}" data-sms-rec="parent">
+                    보호자 ${student?.parentPhone ? `(${esc(student.parentPhone)})` : '(번호없음)'}
+                  </button>
+                  <button type="button" class="m-btn m-btn-sm ${recipient === 'student' ? 'm-btn-emerald' : ''}" data-sms-rec="student">
+                    학생 ${student?.studentPhone ? `(${esc(student.studentPhone)})` : '(번호없음)'}
+                  </button>
+                ` : `
+                  <button type="button" class="m-btn m-btn-sm ${recipient === 'allParents' ? 'm-btn-primary' : ''}" data-sms-rec="allParents">전체 보호자 (${parentPhonesAll.length}명)</button>
+                  <button type="button" class="m-btn m-btn-sm ${recipient === 'allStudents' ? 'm-btn-emerald' : ''}" data-sms-rec="allStudents">전체 학생 (${studentPhonesAll.length}명)</button>
+                  <button type="button" class="m-btn m-btn-sm ${recipient === 'copyOnly' ? 'm-btn-soft-indigo' : ''}" data-sms-rec="copyOnly">📋 복사 전용 (카톡·알림장)</button>
+                `}
+              </div>
+            </div>
+
+            ${mode === 'single' ? `
+              <div>
+                <div class="m-row" style="margin-bottom:5px;">
+                  <span style="font-size:11.5px;font-weight:800;color:#475569;">2. 출결 상황 자동 문구</span>
+                  ${autoRecommendedKey ? '<span class="m-pill" style="background:#e0f2fe;color:#0369a1;">상황 자동 선택됨</span>' : ''}
+                </div>
+                <div class="m-sms-chip-row">
+                  ${AUTO_SMS_ITEMS.map((item) => {
+                    const isOn = selectedKind === 'auto' && selectedId === item.key;
+                    const isRec = autoRecommendedKey === item.key;
+                    return `<button type="button" class="m-sms-chip ${isOn ? 'is-on' : ''}" data-sms-auto="${item.key}">${esc(item.label)}${isRec ? ' ★' : ''}</button>`;
+                  }).join('')}
+                </div>
+              </div>` : ''}
+
+            <div>
+              <div class="m-row" style="margin-bottom:5px;">
+                <span style="font-size:11.5px;font-weight:800;color:#475569;">${mode === 'single' ? '3.' : '2.'} 내 맞춤 문구 (구글 시트 동기화)</span>
+                <button type="button" class="m-btn m-btn-sm m-btn-soft-emerald" id="m-sms-add-open">+ 문구 추가</button>
+              </div>
+              ${customs.length === 0
+                ? `<div style="font-size:11.5px;color:#64748b;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:8px 10px;line-height:1.5;">
+                    등록된 맞춤 문구가 없습니다. <strong>[+ 문구 추가]</strong>를 눌러 <em>징계 절차 안내, 현장학습 공지, 준비물 안내</em> 등을 저장해 두세요.
+                   </div>`
+                : `<div class="m-sms-chip-row">
+                    ${customs.map((c) => {
+                      const isOn = selectedKind === 'custom' && selectedId === c.id;
+                      return `<button type="button" class="m-sms-chip is-custom ${isOn ? 'is-on' : ''}" data-sms-custom="${esc(c.id)}">
+                        <span>${esc(c.title || '제목없음')}</span>
+                        <span class="m-sms-tag">${esc(targetBadgeLabel(c.target))}</span>
+                      </button>`;
+                    }).join('')}
+                  </div>
+                  ${selectedCustom ? `
+                    <div class="m-wrap" style="margin-top:6px;gap:5px;">
+                      <button type="button" class="m-btn m-btn-sm m-btn-soft-sky" id="m-sms-edit-cur">✎ "${esc(selectedCustom.title)}" 수정</button>
+                      <button type="button" class="m-btn m-btn-sm m-btn-soft-rose" id="m-sms-del-cur" ${syncingSms ? 'disabled' : ''}>🗑 삭제</button>
+                    </div>` : ''}`}
+            </div>
+
+            ${editorMode ? `
+              <div class="m-sms-editor-box">
+                <div class="m-row">
+                  <strong style="font-size:12.5px;color:#0f172a;">${editorMode === 'edit' ? '✎ 맞춤 문구 수정' : '+ 새 맞춤 문구 추가'}</strong>
+                  <button type="button" class="m-btn m-btn-sm" id="m-sms-ed-cancel">취소</button>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 98px;gap:6px;">
+                  <input id="m-sms-ed-title" class="m-input" style="padding:7px 9px;font-size:12.5px;" placeholder="문구 이름 (예: 징계 안내, 학급 공지)" value="${esc(editDraft.title)}" />
+                  <select id="m-sms-ed-target" class="m-select" style="padding:7px 6px;font-size:12px;">
+                    <option value="parent" ${editDraft.target === 'parent' ? 'selected' : ''}>보호자용</option>
+                    <option value="student" ${editDraft.target === 'student' ? 'selected' : ''}>학생용</option>
+                    <option value="group" ${editDraft.target === 'group' ? 'selected' : ''}>단체 공지</option>
+                  </select>
+                </div>
+                <div class="m-wrap" style="gap:4px;">
+                  <span style="font-size:10.5px;color:#64748b;font-weight:700;">변수 삽입:</span>
+                  ${['{학생이름}', '{날짜}', '{구분}', '{사유}', '{교시}'].map((v) => `<button type="button" class="m-badge-chip" data-sms-ins="${v}">${v}</button>`).join('')}
+                </div>
+                <textarea id="m-sms-ed-body" class="m-textarea" rows="3" style="font-size:12.5px;" placeholder="예: 안녕하세요. {학생이름} 학생 생활교육위원회 안내드립니다.">${esc(editDraft.body)}</textarea>
+                <button type="button" class="m-btn m-btn-emerald" id="m-sms-ed-save" ${syncingSms ? 'disabled' : ''}>
+                  ${syncingSms ? '구글 시트에 저장 중...' : '저장 및 구글 시트 동기화'}
+                </button>
+              </div>` : ''}
+
+            <div>
+              <div class="m-row" style="margin-bottom:4px;">
+                <span style="font-size:11.5px;font-weight:800;color:#475569;">보낼 내용 (직접 수정 가능)</span>
+                <span style="font-size:10.5px;color:#64748b;">${bodyText.length}자</span>
+              </div>
+              <textarea id="m-sms-body" class="m-textarea" rows="4" placeholder="전송할 문자 또는 공지 내용을 입력하거나 위 문구를 선택하세요...">${esc(bodyText)}</textarea>
+            </div>
+
+            <div class="m-row" style="gap:7px;">
+              <button type="button" class="m-btn m-btn-soft-sky" id="m-sms-copy" style="flex:1;">📋 문구 복사</button>
+              ${canSendSms
+                ? `<a class="m-btn m-btn-primary" id="m-sms-send-link" href="${esc(targetHref)}" style="flex:1.4;">${esc(sendBtnLabel)}</a>`
+                : `<button type="button" class="m-btn" disabled style="flex:1.4;">${esc(sendBtnLabel)}</button>`}
+            </div>
+            ${mode === 'group' ? '<div style="font-size:11px;color:#64748b;line-height:1.45;">• 단체 문자는 기기 기본 문자 앱으로 연결됩니다. 카톡·알림장 공지는 <strong>[📋 문구 복사]</strong>를 이용해 주세요.</div>' : ''}
+          </div>
+        </div>`;
+
+      const closeModal = () => { modalRoot.innerHTML = ''; };
+      modalRoot.querySelector('#m-sms-close').onclick = closeModal;
+      modalRoot.querySelector('#m-sms-bg').onclick = (e) => { if (e.target.id === 'm-sms-bg') closeModal(); };
+
+      modalRoot.querySelectorAll('[data-sms-rec]').forEach((b) => {
+        b.onclick = () => {
+          recipient = b.dataset.smsRec;
+          if (selectedKind === 'auto') bodyText = computeBody();
+          drawSmsModal();
+        };
+      });
+      modalRoot.querySelectorAll('[data-sms-auto]').forEach((b) => {
+        b.onclick = () => {
+          selectedKind = 'auto';
+          selectedId = b.dataset.smsAuto;
+          bodyText = computeBody();
+          editorMode = null;
+          drawSmsModal();
+        };
+      });
+      modalRoot.querySelectorAll('[data-sms-custom]').forEach((b) => {
+        b.onclick = () => {
+          selectedKind = 'custom';
+          selectedId = b.dataset.smsCustom;
+          bodyText = computeBody();
+          editorMode = null;
+          drawSmsModal();
+        };
+      });
+
+      const addOpenBtn = modalRoot.querySelector('#m-sms-add-open');
+      if (addOpenBtn) addOpenBtn.onclick = () => {
+        editorMode = 'new';
+        editDraft = { id: '', title: '', target: mode === 'group' ? 'group' : (recipient === 'student' ? 'student' : 'parent'), body: '' };
+        drawSmsModal();
+      };
+      const editCurBtn = modalRoot.querySelector('#m-sms-edit-cur');
+      if (editCurBtn && selectedCustom) editCurBtn.onclick = () => {
+        editorMode = 'edit';
+        editDraft = { id: selectedCustom.id, title: selectedCustom.title, target: selectedCustom.target || 'parent', body: selectedCustom.body };
+        drawSmsModal();
+      };
+      const delCurBtn = modalRoot.querySelector('#m-sms-del-cur');
+      if (delCurBtn && selectedCustom) delCurBtn.onclick = async () => {
+        if (!confirm(`"${selectedCustom.title}" 문구를 삭제할까요?`)) return;
+        syncingSms = true;
+        const ts = utcNowIso();
+        S.customSmsList = S.customSmsList.map((item) =>
+          item.id === selectedCustom.id ? { ...item, status: 'deleted', updatedAt: ts } : item
+        );
+        const rem = getActiveCustomSmsList();
+        if (rem.length > 0) {
+          selectedKind = 'custom';
+          selectedId = rem[0].id;
+        } else if (mode === 'single') {
+          selectedKind = 'auto';
+          selectedId = autoRecommendedKey || 'parent';
+        } else {
+          selectedKind = 'blank';
+          selectedId = '';
+        }
+        bodyText = computeBody();
+        drawSmsModal();
+        const res = await syncCustomSmsToSheet({ interactive: false });
+        syncingSms = false;
+        showToast(res.synced ? '문구를 삭제하고 구글 시트에 반영했습니다.' : '문구를 삭제했습니다. (다음 동기화 시 반영)', 'info');
+        drawSmsModal();
+      };
+
+      const edCancel = modalRoot.querySelector('#m-sms-ed-cancel');
+      if (edCancel) edCancel.onclick = () => { editorMode = null; drawSmsModal(); };
+      const edTitle = modalRoot.querySelector('#m-sms-ed-title');
+      if (edTitle) edTitle.oninput = (e) => { editDraft.title = e.target.value; };
+      const edTarget = modalRoot.querySelector('#m-sms-ed-target');
+      if (edTarget) edTarget.onchange = (e) => { editDraft.target = e.target.value; };
+      const edBody = modalRoot.querySelector('#m-sms-ed-body');
+      if (edBody) edBody.oninput = (e) => { editDraft.body = e.target.value; };
+      modalRoot.querySelectorAll('[data-sms-ins]').forEach((b) => {
+        b.onclick = () => {
+          const token = b.dataset.smsIns;
+          const ta = modalRoot.querySelector('#m-sms-ed-body');
+          if (ta) {
+            const pos = ta.selectionStart ?? ta.value.length;
+            const end = ta.selectionEnd ?? ta.value.length;
+            ta.value = ta.value.slice(0, pos) + token + ta.value.slice(end);
+            editDraft.body = ta.value;
+            ta.focus();
+            ta.setSelectionRange(pos + token.length, pos + token.length);
+          } else {
+            editDraft.body = (editDraft.body || '') + token;
+          }
+        };
+      });
+      const edSave = modalRoot.querySelector('#m-sms-ed-save');
+      if (edSave) edSave.onclick = async () => {
+        const title = String(editDraft.title || '').trim();
+        const body = String(editDraft.body || '').trim();
+        if (!title || !body) {
+          showToast('문구 이름과 내용을 모두 입력하세요.', 'error');
+          return;
+        }
+        syncingSms = true;
+        const ts = utcNowIso();
+        const itemId = editorMode === 'edit' && editDraft.id ? editDraft.id : `csms_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const entry = {
+          id: itemId,
+          title,
+          target: editDraft.target || 'parent',
+          body,
+          updatedAt: ts,
+          status: 'active',
+        };
+        S.customSmsList = mergeCustomSmsLists(S.customSmsList, [entry]);
+        selectedKind = 'custom';
+        selectedId = itemId;
+        bodyText = renderSmsTemplate(body, ctx);
+        editorMode = null;
+        drawSmsModal();
+        const res = await syncCustomSmsToSheet({ interactive: false });
+        syncingSms = false;
+        showToast(res.synced ? `"${title}" 문구를 저장하고 구글 시트에 동기화했습니다.` : `"${title}" 문구를 저장했습니다.`, 'success');
+        drawSmsModal();
+      };
+
+      const bodyTa = modalRoot.querySelector('#m-sms-body');
+      if (bodyTa) bodyTa.oninput = (e) => {
+        bodyText = e.target.value;
+        const sendA = modalRoot.querySelector('#m-sms-send-link');
+        if (sendA && canSendSms) {
+          if (mode === 'single') {
+            const phone = recipient === 'student' ? (student?.studentPhone || '') : (student?.parentPhone || '');
+            sendA.href = buildSmsHref(phone, bodyText);
+          } else {
+            const phones = recipient === 'allStudents' ? studentPhonesAll : parentPhonesAll;
+            sendA.href = buildGroupSmsHref(phones, bodyText);
+          }
+        }
+      };
+
+      const copyBtn = modalRoot.querySelector('#m-sms-copy');
+      if (copyBtn) copyBtn.onclick = async () => {
+        const txt = String(bodyText || '').trim();
+        if (!txt) { showToast('복사할 내용이 비어 있습니다.', 'error'); return; }
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast('문구를 클립보드에 복사했습니다.', 'success');
+        } catch {
+          const ta = modalRoot.querySelector('#m-sms-body');
+          if (ta) { ta.select(); document.execCommand('copy'); }
+          showToast('문구를 복사했습니다.', 'success');
+        }
+      };
+    };
+
+    drawSmsModal();
   }
 
   // ==================== Tab Renderers ====================
@@ -2020,15 +2523,6 @@
       const curMeals = S.mealsCacheByDate[S.mealDate] || S.mealsToday || [];
       if (!curMeals || curMeals.length === 0) {
         return `<div class="m-empty">${esc(formatDateDay(S.mealDate))} 등록된 급식이 없습니다. (방학·휴업 또는 미등록)</div>`;
-      }
-      if (curMeals.length === 1) {
-        const m = curMeals[0];
-        const dishes = String(m.menu || '').split('\n').map((x) => x.trim()).filter(Boolean);
-        return `
-          ${renderMealNutri(m)}
-          <div class="m-meal-grid">
-            ${dishes.map((d) => `<div style="padding:6px 8px;background:#fff;border:1px solid #a7f3d0;border-radius:8px;font-size:11.5px;font-weight:600;color:#064e3b;">${esc(d)}</div>`).join('')}
-          </div>`;
       }
       return curMeals.map((m) => `
         <div style="padding:8px 10px;background:#fff;border:1px solid #a7f3d0;border-radius:10px;font-size:12px;color:#064e3b;display:flex;flex-direction:column;gap:5px;">
@@ -2249,6 +2743,7 @@
           <button class="m-btn m-btn-sm ${S.attFilter === 'missing' ? 'm-btn-rose' : 'm-btn-soft-rose'}" data-af="missing">미제출 (${missingRecs.length})</button>
           <button class="m-btn m-btn-sm ${S.attFilter === 'hold' ? 'm-btn-soft-amber' : ''}" data-af="hold">보류 (${holdRecs.length})</button>
           <button class="m-btn m-btn-sm ${S.quickAttMode ? 'm-btn-emerald' : 'm-btn-soft-indigo'}" id="att-quick-tog">⚡ 빠른입력 ${S.quickAttMode ? 'ON' : 'OFF'}</button>
+          <button class="m-btn m-btn-sm m-btn-soft-sky" id="att-group-sms">📢 단체 공지</button>
         </div>
         <input id="att-search" class="m-input" placeholder="번호 또는 이름 검색..." value="${esc(S.attSearch)}" />
       </div>
@@ -2260,16 +2755,14 @@
           <strong style="font-size:13.5px;color:#be123c;">📄 미제출 서류 원터치 완료 · 안내 문자</strong>
           ${missingRecs.map((r) => {
             const stObj = S.students.find((s) => s.studentId === r.studentId || s.name === r.name);
-            const tpls = getActiveSmsTemplates();
-            const smsTxt = renderSmsTemplate(tpls.docMissingParent, { name: r.name, date: r.date.slice(5), type: r.type, reason: r.reason, period: r.period });
-            const smsUrl = stObj?.parentPhone ? buildSmsHref(stObj.parentPhone, smsTxt) : '';
+            const stKey = stObj ? studentKeyOf(stObj) : (r.studentId || r.name);
             return `
               <div class="m-student-item">
                 <div>
                   <strong>${esc(r.name)}</strong> <span style="font-size:11.5px;color:#64748b;">${esc(r.date)} · ${esc(r.type)}(${esc(r.reason)})</span>
                 </div>
                 <div class="m-wrap" style="gap:4px;">
-                  ${smsUrl ? `<a class="m-btn m-btn-sm m-btn-soft-indigo" href="${esc(smsUrl)}" title="보호자 서류 안내 문자">✉️ 문자</a>` : ''}
+                  <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" data-open-sms-missing="${esc(stKey)}|${esc(r.date)}" title="서류 안내 문자">✉️ 문자</button>
                   <button class="m-btn m-btn-sm m-btn-emerald" data-mark-rep="${esc(r.studentId || r.name)}|${esc(r.date)}">제출 완료 ✓</button>
                 </div>
               </div>`;
@@ -2291,13 +2784,6 @@
               const stKey = studentKeyOf(st);
               const rec = byStudentOnDate[st.studentId] || byStudentOnDate[st.name];
               const syncChip = rec ? renderAttSyncChip(stKey, S.selectedDate) : (S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'pending' || S.syncStateByKey[`${stKey}|${S.selectedDate}`] === 'syncing' ? renderAttSyncChip(stKey, S.selectedDate) : '');
-              const tpls = getActiveSmsTemplates();
-              let smsUrl = '';
-              if (rec && st.parentPhone) {
-                const tplKey = rec.type === '보류' ? 'holdParent' : rec.type === '조퇴' ? 'earlyLeaveParent' : (isDocRequired(rec) && !rec.reportSubmitted) ? 'docMissingParent' : 'parent';
-                const smsBody = renderSmsTemplate(tpls[tplKey] || tpls.parent, { name: st.name, date: S.selectedDate.slice(5), type: rec.type, reason: rec.reason, period: rec.period });
-                smsUrl = buildSmsHref(st.parentPhone, smsBody);
-              }
               return `
                 <div class="m-student-item ${rec ? 'has-rec' : ''}" data-open-st="${esc(stKey)}" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:4px;">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -2311,7 +2797,7 @@
                       ${rec && (rec.period || rec.note) ? `<div style="font-size:11.5px;color:#475569;margin-top:2px;">${esc(rec.period)}${rec.note ? ` · ${esc(rec.note)}` : ''}</div>` : ''}
                     </div>
                     <div class="m-wrap" style="flex-shrink:0;gap:4px;" onclick="event.stopPropagation()">
-                      ${smsUrl ? `<a class="m-btn m-btn-sm m-btn-soft-indigo" href="${esc(smsUrl)}" title="보호자 안내 문자">✉️</a>` : ''}
+                      <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" data-open-sms-st="${esc(stKey)}" title="안내 문자 · 맞춤 문구">✉️</button>
                       ${st.parentPhone ? `<a class="m-btn m-btn-sm" href="tel:${esc(st.parentPhone)}" title="보호자 전화">📞</a>` : ''}
                       <button class="m-btn m-btn-sm ${rec ? 'm-btn-soft-sky' : ''}" data-open-st="${esc(stKey)}">${rec ? '수정' : '입력'}</button>
                     </div>
@@ -2387,7 +2873,10 @@
       <div class="m-card">
         <div class="m-row">
           <strong style="font-size:14.5px;">💬 학생 상담 일지 · 비상연락처</strong>
-          ${S.students.length > 0 ? `<button class="m-btn m-btn-sm ${showGrid ? 'm-btn-primary' : 'm-btn-soft-sky'}" id="cn-toggle-picker">${showGrid ? '명단 접기 ▲' : '학생 선택 ▾'}</button>` : ''}
+          <div class="m-wrap" style="gap:4px;">
+            <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="cn-group-sms">📢 단체 공지</button>
+            ${S.students.length > 0 ? `<button class="m-btn m-btn-sm ${showGrid ? 'm-btn-primary' : 'm-btn-soft-sky'}" id="cn-toggle-picker">${showGrid ? '명단 접기 ▲' : '학생 선택 ▾'}</button>` : ''}
+          </div>
         </div>
         ${picked ? `
           <div class="m-row" style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:11px;padding:8px 10px;">
@@ -2416,9 +2905,9 @@
               <div style="font-size:10.5px;color:#64748b;">• 초록 점(●)은 상담 기록이 있는 학생 · 터치하면 자동으로 접힙니다.</div>`}` : ''}
         ${picked ? `
           <div class="m-wrap">
-            ${picked.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(picked.parentPhone)}">📞 보호자 ${esc(picked.parentPhone)}</a>
-              <a class="m-btn m-btn-sm m-btn-soft-indigo" href="sms:${esc(picked.parentPhone)}">✉️ 보호자 문자</a>` : ''}
+            ${picked.parentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-sky" href="tel:${esc(picked.parentPhone)}">📞 보호자 ${esc(picked.parentPhone)}</a>` : ''}
             ${picked.studentPhone ? `<a class="m-btn m-btn-sm m-btn-soft-emerald" href="tel:${esc(picked.studentPhone)}">📞 학생 ${esc(picked.studentPhone)}</a>` : ''}
+            <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="cn-open-sms">✉️ 안내 문자 · 맞춤 문구</button>
           </div>` : ''}
       </div>
 
@@ -2435,7 +2924,7 @@
             <input type="date" id="cn-date" class="m-input" value="${esc(todayStr())}" />
             <select id="cn-cat" class="m-select">${CN_CATS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
           </div>
-          <textarea id="cn-text" class="m-textarea" rows="3" placeholder="상담 내용이나 학부모 통화 요지를 입력하세요..."></textarea>
+          <textarea id="cn-text" class="m-textarea" rows="3" placeholder="상담 내용이나 학부모 통화 요지를 입력하세요...">${esc(S.cnDraft || '')}</textarea>
           <input id="cn-follow" class="m-input" placeholder="후속 조치 (선택)" />
           <button class="m-btn m-btn-primary" id="cn-add">상담 기록 저장 및 동기화</button>
         </div>
@@ -2751,6 +3240,26 @@
               <button type="button" class="m-btn m-btn-emerald" id="sy-save-sms" style="flex:1;">문자 문구 저장</button>
               <button type="button" class="m-btn m-btn-sm" id="sy-reset-sms">PC/기본값 복원</button>
             </div>
+            <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;display:flex;flex-direction:column;gap:7px;">
+              <div class="m-row">
+                <strong style="font-size:12.5px;color:#0f172a;">📌 내 맞춤 문구 (${getActiveCustomSmsList().length}개 · 시트 동기화)</strong>
+                <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="sy-manage-custom-sms">+ 추가 · 관리</button>
+              </div>
+              ${(() => {
+                const customs = getActiveCustomSmsList();
+                if (!customs.length) {
+                  return '<div style="font-size:11.5px;color:#64748b;">징계 안내, 현장학습 공지, 준비물 안내 등 자주 쓰는 문구를 추가하면 안드로이드·아이폰·PC에 자동 동기화됩니다.</div>';
+                }
+                return customs.map((c) => `
+                  <div class="m-student-item" style="padding:7px 9px;">
+                    <div style="min-width:0;flex:1;">
+                      <strong style="font-size:12.5px;">${esc(c.title)}</strong>
+                      <div style="font-size:11px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.body)}</div>
+                    </div>
+                    <button type="button" class="m-btn m-btn-sm m-btn-soft-rose" data-sy-del-csms="${esc(c.id)}">삭제</button>
+                  </div>`).join('');
+              })()}
+            </div>
           </div>
         </details>
       </div>
@@ -2983,6 +3492,39 @@
       });
       const quickTog = root.querySelector('#att-quick-tog');
       if (quickTog) quickTog.onclick = () => { S.quickAttMode = !S.quickAttMode; render(); };
+      const attGroupSms = root.querySelector('#att-group-sms');
+      if (attGroupSms) attGroupSms.onclick = () => openSmsComposerModal({ mode: 'group', date: S.selectedDate });
+      root.querySelectorAll('[data-open-sms-st]').forEach((b) => {
+        b.onclick = () => {
+          const stKey = b.dataset.openSmsSt;
+          const st = S.students.find((s) => studentKeyOf(s) === stKey);
+          if (!st) return;
+          const rec = S.attMap[`${stKey}|${S.selectedDate}`];
+          const activeRec = rec && rec.status !== 'deleted' ? rec : null;
+          openSmsComposerModal({
+            mode: 'single',
+            student: st,
+            record: activeRec,
+            date: S.selectedDate,
+            defaultAutoKey: pickDefaultAutoSmsKey(activeRec),
+          });
+        };
+      });
+      root.querySelectorAll('[data-open-sms-missing]').forEach((b) => {
+        b.onclick = () => {
+          const [stKey, dt] = b.dataset.openSmsMissing.split('|');
+          const st = S.students.find((s) => studentKeyOf(s) === stKey || s.studentId === stKey || s.name === stKey);
+          if (!st) return;
+          const rec = S.attMap[`${studentKeyOf(st)}|${dt}`] || null;
+          openSmsComposerModal({
+            mode: 'single',
+            student: st,
+            record: rec,
+            date: dt,
+            defaultAutoKey: 'docMissingParent',
+          });
+        };
+      });
       root.querySelectorAll('[data-qatt]').forEach((b) => {
         b.onclick = () => {
           const [stKey, pid] = b.dataset.qatt.split('|');
@@ -3070,6 +3612,22 @@
     } else if (S.activeTab === 'counseling') {
       const togBtn = root.querySelector('#cn-toggle-picker');
       if (togBtn) togBtn.onclick = () => { S.cnPickerOpen = !S.cnPickerOpen; render(); };
+      const cnGroupSms = root.querySelector('#cn-group-sms');
+      if (cnGroupSms) cnGroupSms.onclick = () => openSmsComposerModal({ mode: 'group', date: todayStr() });
+      const cnOpenSms = root.querySelector('#cn-open-sms');
+      if (cnOpenSms) cnOpenSms.onclick = () => {
+        const st = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey);
+        if (!st) return;
+        const todayRec = S.attMap[`${studentKeyOf(st)}|${todayStr()}`];
+        const activeRec = todayRec && todayRec.status !== 'deleted' ? todayRec : null;
+        openSmsComposerModal({
+          mode: 'single',
+          student: st,
+          record: activeRec,
+          date: todayStr(),
+          defaultAutoKey: pickDefaultAutoSmsKey(activeRec),
+        });
+      };
       const pickBar = root.querySelector('#cn-picked-bar');
       if (pickBar) pickBar.onclick = () => { S.cnPickerOpen = !S.cnPickerOpen; render(); };
       const prevBtn = root.querySelector('#cn-prev-st');
@@ -3093,11 +3651,15 @@
       });
       const voiceBtn = root.querySelector('#cn-voice-btn');
       if (voiceBtn) voiceBtn.onclick = () => toggleCounselingVoice();
+      const cnTa = root.querySelector('#cn-text');
+      if (cnTa) cnTa.oninput = (e) => { S.cnDraft = e.target.value; };
       const addBtn = root.querySelector('#cn-add');
       if (addBtn) {
         addBtn.onclick = async () => {
+          if (S.voiceListening) stopCounselingVoice(true);
           const st = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey);
-          const content = root.querySelector('#cn-text').value.trim();
+          const taNow = root.querySelector('#cn-text');
+          const content = String((taNow ? taNow.value : S.cnDraft) || '').trim();
           if (!st || !content) { showToast('상담 내용을 입력하세요.', 'error'); return; }
           const entry = {
             id: `cn_m_${Date.now()}`,
@@ -3111,6 +3673,7 @@
             status: 'active',
           };
           try {
+            S.cnDraft = '';
             await saveCounselingMutation((list) => list.unshift(entry));
             showToast('상담 기록을 시트에 저장했습니다.', 'success');
           } catch (err) { showToast(err.message, 'error'); }
@@ -3213,6 +3776,7 @@
         S.attMap = {};
         S.todos = [];
         S.counseling = [];
+        S.customSmsList = [];
         S.attQueue = [];
         S.syncStateByKey = {};
         S.attSyncStatus = 'idle';
@@ -3298,6 +3862,22 @@
         showToast('문자 문구를 PC/기본 설정으로 복원했습니다.', 'info');
         render();
       };
+      const manageCustomSmsBtn = root.querySelector('#sy-manage-custom-sms');
+      if (manageCustomSmsBtn) manageCustomSmsBtn.onclick = () => openSmsComposerModal({ mode: 'group', openAddForm: getActiveCustomSmsList().length === 0 });
+      root.querySelectorAll('[data-sy-del-csms]').forEach((b) => {
+        b.onclick = async () => {
+          const cid = b.dataset.syDelCsms;
+          const target = getActiveCustomSmsList().find((x) => x.id === cid);
+          if (!target || !confirm(`"${target.title}" 맞춤 문구를 삭제할까요?`)) return;
+          const ts = utcNowIso();
+          S.customSmsList = S.customSmsList.map((item) =>
+            item.id === cid ? { ...item, status: 'deleted', updatedAt: ts } : item
+          );
+          render();
+          const res = await syncCustomSmsToSheet({ interactive: false });
+          showToast(res.synced ? '맞춤 문구를 삭제하고 구글 시트에 동기화했습니다.' : '맞춤 문구를 삭제했습니다.', 'info');
+        };
+      });
       root.querySelectorAll('[data-pick-school]').forEach((b) => {
         b.onclick = () => {
           const picked = S.schoolResults[Number(b.dataset.pickSchool)];
@@ -3320,26 +3900,56 @@
 
   // Continuous Voice Dictation for Counseling Notes (Android Chrome + iOS Safari)
   let voiceRecog = null;
+  let voiceSessionCommitted = false;
+
+  function commitVoiceChunk(rawText) {
+    const chunk = String(rawText || '').trim();
+    if (!chunk) return false;
+    const ta = root.querySelector('#cn-text');
+    const cur = String((ta ? ta.value : S.cnDraft) || '').trim();
+    if (cur && (cur === chunk || cur.endsWith(` ${chunk}`) || cur.endsWith(chunk))) {
+      S.cnDraft = cur;
+      if (ta) ta.value = cur;
+      return false;
+    }
+    const next = cur ? `${cur} ${chunk}` : chunk;
+    S.cnDraft = next;
+    if (ta) ta.value = next;
+    return true;
+  }
+
   function stopCounselingVoice(silent = false) {
+    // Flush any uncommitted interim speech before stopping (critical on Android Chrome)
+    if (S.voiceInterim) {
+      if (commitVoiceChunk(S.voiceInterim)) voiceSessionCommitted = true;
+    } else {
+      const ta0 = root.querySelector('#cn-text');
+      if (ta0) S.cnDraft = ta0.value;
+    }
     S.voiceListening = false;
     S.voiceInterim = '';
     if (voiceRecog) {
-      try { voiceRecog.onend = null; voiceRecog.stop(); } catch {}
+      try {
+        voiceRecog.onresult = null;
+        voiceRecog.onerror = null;
+        voiceRecog.onend = null;
+        voiceRecog.stop();
+      } catch {}
       voiceRecog = null;
     }
     if (!silent && S.activeTab === 'counseling') {
-      const ta = root.querySelector('#cn-text');
-      const savedDraft = ta ? ta.value : '';
       render();
       const ta2 = root.querySelector('#cn-text');
-      if (ta2 && savedDraft) ta2.value = savedDraft;
+      if (ta2 && S.cnDraft) ta2.value = S.cnDraft;
     }
   }
 
   function toggleCounselingVoice() {
     if (S.voiceListening) {
+      const hadNew = voiceSessionCommitted || Boolean(S.voiceInterim);
       stopCounselingVoice(false);
-      showToast('음성 입력을 정지했습니다.', 'info');
+      showToast(hadNew ? '음성 입력 내용을 상담창에 반영했습니다.' : '음성 입력을 정지했습니다.', hadNew ? 'success' : 'info');
+      voiceSessionCommitted = false;
       return;
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -3347,46 +3957,75 @@
       showToast('이 브라우저는 음성 인식을 지원하지 않습니다. 키보드 마이크 버튼을 이용해 주세요.', 'error');
       return;
     }
+    const ta0 = root.querySelector('#cn-text');
+    if (ta0) S.cnDraft = ta0.value;
     S.voiceListening = true;
     S.voiceInterim = '';
+    voiceSessionCommitted = false;
+    let lastRestartAt = 0;
+
     const startSession = () => {
       if (!S.voiceListening) return;
       try {
         const rec = new SR();
         rec.lang = 'ko-KR';
-        rec.continuous = true;
+        // Android Chrome drops finalization under continuous=true; single-utterance + auto-restart is far more reliable
+        rec.continuous = !isAndroidBrowser;
         rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        let sessionFinalIdx = 0;
+
         rec.onresult = (ev) => {
-          let finalChunk = '';
-          let interim = '';
-          for (let i = ev.resultIndex; i < ev.results.length; i++) {
-            const tr = ev.results[i][0]?.transcript || '';
-            if (ev.results[i].isFinal) finalChunk += tr;
-            else interim += tr;
-          }
-          if (finalChunk.trim()) {
-            const ta = root.querySelector('#cn-text');
-            if (ta) {
-              const cur = ta.value.trim();
-              ta.value = cur ? `${cur} ${finalChunk.trim()}` : finalChunk.trim();
+          const finalParts = [];
+          const interimParts = [];
+          const startIdx = Math.max(ev.resultIndex || 0, sessionFinalIdx);
+          for (let i = startIdx; i < ev.results.length; i++) {
+            const tr = String(ev.results[i]?.[0]?.transcript || '').trim();
+            if (!tr) continue;
+            if (ev.results[i].isFinal) {
+              finalParts.push(tr);
+              sessionFinalIdx = i + 1;
+            } else {
+              interimParts.push(tr);
             }
           }
-          S.voiceInterim = interim.trim();
+          const finalTxt = finalParts.join(' ').trim();
+          if (finalTxt) {
+            if (commitVoiceChunk(finalTxt)) voiceSessionCommitted = true;
+            S.voiceInterim = '';
+          }
+          const interimTxt = interimParts.join(' ').trim();
+          if (interimTxt) S.voiceInterim = interimTxt;
+          else if (finalTxt) S.voiceInterim = '';
           const liveEl = root.querySelector('#cn-voice-live');
           if (liveEl) {
-            liveEl.innerHTML = `🎤 연속 듣는 중... (정지를 누르기 전까지 이어서 받아씁니다)${S.voiceInterim ? `<div style="color:#475569;margin-top:2px;">${esc(S.voiceInterim)}</div>` : ''}`;
+            liveEl.innerHTML = `🎤 듣는 중... (정지를 누르기 전까지 이어서 받아씁니다)${S.voiceInterim ? `<div style="color:#0f172a;margin-top:3px;">💬 ${esc(S.voiceInterim)}</div>` : ''}`;
           }
         };
         rec.onerror = (err) => {
-          if (err?.error === 'not-allowed' || err?.error === 'service-not-allowed') {
+          const code = String(err?.error || '');
+          if (code === 'not-allowed' || code === 'service-not-allowed') {
             stopCounselingVoice(false);
-            showToast('마이크 권한을 허용해 주세요.', 'error');
+            showToast('마이크 권한을 허용해 주세요. (브라우저 주소창 권한 확인)', 'error');
+          } else if (code === 'audio-capture') {
+            stopCounselingVoice(false);
+            showToast('마이크 장치를 찾을 수 없습니다. 기기 권한을 확인해 주세요.', 'error');
+          } else if (code === 'network') {
+            stopCounselingVoice(false);
+            showToast('음성 인식 네트워크 오류가 발생했습니다. 인터넷 연결을 확인해 주세요.', 'error');
           }
         };
         rec.onend = () => {
-          // Auto-restart seamlessly on mobile pause until user taps Stop
+          // Always commit any pending interim text before restarting or finishing
+          if (S.voiceInterim) {
+            if (commitVoiceChunk(S.voiceInterim)) voiceSessionCommitted = true;
+            S.voiceInterim = '';
+          }
           if (S.voiceListening && S.activeTab === 'counseling') {
-            setTimeout(() => { if (S.voiceListening) startSession(); }, 180);
+            const now = Date.now();
+            const delay = now - lastRestartAt < 600 ? 350 : 180;
+            lastRestartAt = now;
+            setTimeout(() => { if (S.voiceListening && S.activeTab === 'counseling') startSession(); }, delay);
           }
         };
         voiceRecog = rec;
@@ -3396,11 +4035,7 @@
         showToast('음성 인식을 시작할 수 없습니다. 키보드 마이크를 이용해 주세요.', 'error');
       }
     };
-    const ta = root.querySelector('#cn-text');
-    const draft = ta ? ta.value : '';
     render();
-    const ta2 = root.querySelector('#cn-text');
-    if (ta2 && draft) ta2.value = draft;
     startSession();
   }
 
