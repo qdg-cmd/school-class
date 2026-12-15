@@ -414,9 +414,10 @@
         loginHint: String(raw.loginHint || '').trim(),
         customPeriodTimes: raw.customPeriodTimes && typeof raw.customPeriodTimes === 'object' ? raw.customPeriodTimes : null,
         customSmsTemplates: raw.customSmsTemplates && typeof raw.customSmsTemplates === 'object' ? raw.customSmsTemplates : null,
+        geminiApiKey: String(raw.geminiApiKey || '').trim(),
       };
     } catch {
-      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '', customPeriodTimes: null, customSmsTemplates: null };
+      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '', customPeriodTimes: null, customSmsTemplates: null, geminiApiKey: '' };
     }
   }
 
@@ -576,6 +577,7 @@
     voiceStopping: false,
     voiceStatusMsg: '',
     voiceInterim: '',
+    voiceDiagMsg: '',
     sheetPeriodTimes: savedCache.sheetPeriodTimes && typeof savedCache.sheetPeriodTimes === 'object' ? savedCache.sheetPeriodTimes : null,
     sheetSmsTemplates: savedCache.sheetSmsTemplates && typeof savedCache.sheetSmsTemplates === 'object' ? savedCache.sheetSmsTemplates : null,
     customSmsList: Array.isArray(savedCache.customSmsList) ? savedCache.customSmsList : [],
@@ -3026,10 +3028,18 @@
           <div class="m-row">
             <strong style="font-size:13.5px;">+ ${esc(picked.name)} 학생 상담 기록 추가</strong>
             <button type="button" class="m-btn m-btn-sm m-voice-btn ${S.voiceListening ? 'is-rec' : 'm-btn-soft-rose'}" id="cn-voice-btn" ${S.voiceStopping ? 'disabled' : ''}>
-              ${S.voiceStopping ? '⏳ 변환 중...' : S.voiceListening ? '⏹ 음성 정지' : '🎤 말로 입력'}
+              ${S.voiceStopping ? '⏳ 변환 중...' : S.voiceListening ? '⏹ 음성 정지' : (S.cfg.geminiApiKey ? '🎙️ AI 녹음' : '🎤 말로 입력')}
             </button>
           </div>
           ${S.voiceListening ? `<div id="cn-voice-live" style="font-size:11.5px;color:#be123c;background:#fff1f2;border:1px solid #fecdd3;border-radius:9px;padding:7px 9px;font-weight:700;">${esc(S.voiceStatusMsg || '🎤 듣는 중... 말씀해 주세요')}${S.voiceInterim ? `<div style="color:#0f172a;margin-top:3px;">💬 ${esc(S.voiceInterim)}</div>` : ''}</div>` : ''}
+          ${!S.voiceListening && S.voiceDiagMsg ? `
+            <div style="font-size:11.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;">
+              <div style="line-height:1.45;">${esc(S.voiceDiagMsg)}</div>
+              <div class="m-wrap" style="gap:5px;">
+                <button type="button" class="m-btn m-btn-sm m-btn-soft-sky" id="cn-focus-kb">⌨️ 키보드 마이크로 입력</button>
+                <button type="button" class="m-btn m-btn-sm m-btn-soft-indigo" id="cn-go-ai-voice">🎙️ AI 녹음 설정 (연동)</button>
+              </div>
+            </div>` : ''}
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
             <input type="date" id="cn-date" class="m-input" value="${esc(todayStr())}" />
             <select id="cn-cat" class="m-select">${CN_CATS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
@@ -3373,6 +3383,23 @@
                     <button type="button" class="m-btn m-btn-sm m-btn-soft-rose" data-sy-del-csms="${esc(c.id)}">삭제</button>
                   </div>`).join('');
               })()}
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="m-card">
+        <details>
+          <summary style="cursor:pointer;font-size:14px;font-weight:800;color:#0f172a;padding:2px 0;">🎙️ 고품질 AI 음성 녹음·받아쓰기 ${S.cfg.geminiApiKey ? '(연결됨 ✓)' : '(선택)'}</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+            <div style="font-size:11.5px;color:#64748b;line-height:1.55;">
+              갤럭시/아이폰 기본 웹 음성인식이 불안정할 때, 본인 <strong>Gemini API 키</strong>(무료 발급 가능 · Google AI Studio)를 입력하면 실제 마이크로 녹음한 뒤 AI가 정확하게 받아씁니다.<br/>
+              • 입력한 키는 <strong>이 스마트폰 내부(localStorage)에만</strong> 저장되며 구글 시트나 서버로 전송되지 않습니다.
+            </div>
+            <input id="sy-gemini-key" type="${inputType}" autocomplete="off" class="m-input" placeholder="AIza... (선택 입력)" value="${esc(S.cfg.geminiApiKey || '')}" />
+            <div class="m-wrap">
+              <button type="button" class="m-btn m-btn-emerald" id="sy-save-gemini" style="flex:1;">AI 음성 키 저장</button>
+              ${S.cfg.geminiApiKey ? '<button type="button" class="m-btn m-btn-sm m-btn-soft-rose" id="sy-del-gemini">삭제</button>' : ''}
             </div>
           </div>
         </details>
@@ -3772,6 +3799,14 @@
       });
       const voiceBtn = root.querySelector('#cn-voice-btn');
       if (voiceBtn) voiceBtn.onclick = () => toggleCounselingVoice();
+      const kbBtn = root.querySelector('#cn-focus-kb');
+      if (kbBtn) kbBtn.onclick = () => {
+        const ta = root.querySelector('#cn-text');
+        if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+        showToast('키보드가 올라오면 키보드 상단 마이크(🎙️) 버튼을 눌러 말씀하세요.', 'info');
+      };
+      const aiVoiceBtn = root.querySelector('#cn-go-ai-voice');
+      if (aiVoiceBtn) aiVoiceBtn.onclick = () => navigateTab('sync');
       const cnTa = root.querySelector('#cn-text');
       if (cnTa) cnTa.oninput = (e) => { S.cnDraft = e.target.value; };
       const addBtn = root.querySelector('#cn-add');
@@ -3983,6 +4018,22 @@
         showToast('문자 문구를 PC/기본 설정으로 복원했습니다.', 'info');
         render();
       };
+      const saveGeminiBtn = root.querySelector('#sy-save-gemini');
+      if (saveGeminiBtn) saveGeminiBtn.onclick = () => {
+        const val = String(root.querySelector('#sy-gemini-key')?.value || '').trim();
+        S.cfg.geminiApiKey = val;
+        saveCfg(S.cfg);
+        S.voiceDiagMsg = '';
+        showToast(val ? 'AI 음성 녹음 키를 이 기기에 저장했습니다. 상담 탭에서 [🎙️ AI 녹음]을 사용할 수 있습니다.' : 'AI 음성 키를 비웠습니다.', 'success');
+        render();
+      };
+      const delGeminiBtn = root.querySelector('#sy-del-gemini');
+      if (delGeminiBtn) delGeminiBtn.onclick = () => {
+        S.cfg.geminiApiKey = '';
+        saveCfg(S.cfg);
+        showToast('AI 음성 키를 삭제했습니다. 기본 브라우저 음성 입력으로 전환됩니다.', 'info');
+        render();
+      };
       const manageCustomSmsBtn = root.querySelector('#sy-manage-custom-sms');
       if (manageCustomSmsBtn) manageCustomSmsBtn.onclick = () => openSmsComposerModal({ mode: 'group', openAddForm: getActiveCustomSmsList().length === 0 });
       root.querySelectorAll('[data-sy-del-csms]').forEach((b) => {
@@ -4019,13 +4070,22 @@
     }
   }
 
-  // Continuous Voice Dictation for Counseling Notes (Android Chrome + iOS Safari)
+  // Continuous Voice Dictation for Counseling Notes (Web Speech + Optional MediaRecorder/Gemini AI)
   let voiceRecog = null;
+  let voiceMediaRec = null;
+  let voiceMediaStream = null;
+  let voiceMediaChunks = [];
+  let voiceRecTimer = null;
+  let voiceRecStartedAt = 0;
   let voiceSessionCommitted = false;
   let voiceEverStarted = false;
   let voiceEverHeard = false;
+  let voiceResultCount = 0;
+  let voiceLastError = '';
   let voiceSilentEndCount = 0;
+  let voiceStopDelayTimer = null;
   let voiceStopTimer = null;
+  let voiceBaseDraft = '';
 
   function updateVoiceLiveUi() {
     const liveEl = root.querySelector('#cn-voice-live');
@@ -4035,7 +4095,15 @@
     const btn = root.querySelector('#cn-voice-btn');
     if (btn) {
       btn.disabled = Boolean(S.voiceStopping);
-      btn.textContent = S.voiceStopping ? '⏳ 변환 중...' : S.voiceListening ? '⏹ 음성 정지' : '🎤 말로 입력';
+      btn.textContent = S.voiceStopping ? '⏳ 변환 중...' : S.voiceListening ? '⏹ 음성 정지' : (S.cfg.geminiApiKey ? '🎙️ AI 녹음' : '🎤 말로 입력');
+    }
+    // Mirror interim speech live into #cn-text so user immediately sees words appearing
+    if (S.voiceListening && S.voiceInterim) {
+      const ta = root.querySelector('#cn-text');
+      if (ta) {
+        const base = String(voiceBaseDraft || '').trim();
+        ta.value = base ? `${base} ${S.voiceInterim}` : S.voiceInterim;
+      }
     }
   }
 
@@ -4043,30 +4111,192 @@
     const chunk = String(rawText || '').trim();
     if (!chunk) return false;
     const ta = root.querySelector('#cn-text');
-    const cur = String((ta ? ta.value : S.cnDraft) || '').trim();
+    const cur = String(voiceBaseDraft || S.cnDraft || '').trim();
     if (cur && (cur === chunk || cur.endsWith(` ${chunk}`) || cur.endsWith(chunk))) {
+      voiceBaseDraft = cur;
       S.cnDraft = cur;
       if (ta) ta.value = cur;
       return false;
     }
     const next = cur ? `${cur} ${chunk}` : chunk;
+    voiceBaseDraft = next;
     S.cnDraft = next;
     if (ta) ta.value = next;
     return true;
   }
 
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('녹음 파일을 읽을 수 없습니다.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function transcribeAudioWithGemini(blob) {
+    const apiKey = String(S.cfg.geminiApiKey || '').trim();
+    const rawMime = String(blob?.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    const b64 = await blobToBase64(blob);
+    const prompt = '다음 한국어 음성은 학교 담임교사의 학생 또는 학부모 상담 내용 메모입니다. 서론·설명·기호 없이 들린 내용을 자연스럽고 정확한 한국어 문장으로만 받아적어 주세요.';
+    const payload = {
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: rawMime, data: b64 } },
+        ],
+      }],
+    };
+    const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    let lastErr = '';
+    for (const model of models) {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const txt = (json?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || '').join(' ').trim();
+        if (txt) return txt;
+        throw new Error('녹음된 음성이 너무 작거나 말이 감지되지 않았습니다.');
+      }
+      lastErr = json?.error?.message || `HTTP ${res.status}`;
+      if (res.status !== 404) break;
+    }
+    throw new Error(`AI 음성 변환 실패: ${lastErr || 'API 키를 확인하세요.'}`);
+  }
+
+  function releaseMediaStream() {
+    clearInterval(voiceRecTimer);
+    voiceRecTimer = null;
+    if (voiceMediaStream) {
+      try { voiceMediaStream.getTracks().forEach((t) => t.stop()); } catch {}
+      voiceMediaStream = null;
+    }
+    voiceMediaRec = null;
+    voiceMediaChunks = [];
+  }
+
+  async function startAiAudioRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('이 브라우저에서는 오디오 녹음(MediaRecorder)을 지원하지 않습니다.', 'error');
+      return;
+    }
+    const ta0 = root.querySelector('#cn-text');
+    if (ta0) { S.cnDraft = ta0.value; voiceBaseDraft = ta0.value; }
+    S.voiceDiagMsg = '';
+    S.voiceListening = true;
+    S.voiceStopping = false;
+    S.voiceInterim = '';
+    S.voiceStatusMsg = '🎙️ 마이크 권한 확인 중...';
+    render();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceMediaStream = stream;
+      const candTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      const pickedMime = candTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || '';
+      const mr = pickedMime ? new MediaRecorder(stream, { mimeType: pickedMime }) : new MediaRecorder(stream);
+      voiceMediaChunks = [];
+      voiceMediaRec = mr;
+      voiceRecStartedAt = Date.now();
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) voiceMediaChunks.push(ev.data);
+      };
+      mr.start(500);
+      S.voiceStatusMsg = '🔴 AI 녹음 중 (00:00) · 완료 후 [음성 정지]를 누르세요';
+      updateVoiceLiveUi();
+      voiceRecTimer = setInterval(() => {
+        if (!S.voiceListening || S.voiceStopping) return;
+        const sec = Math.max(0, Math.floor((Date.now() - voiceRecStartedAt) / 1000));
+        S.voiceStatusMsg = `🔴 AI 녹음 중 (${pad2(Math.floor(sec / 60))}:${pad2(sec % 60)}) · 완료 후 [음성 정지]를 누르세요`;
+        updateVoiceLiveUi();
+      }, 1000);
+    } catch {
+      releaseMediaStream();
+      S.voiceListening = false;
+      S.voiceStopping = false;
+      S.voiceStatusMsg = '';
+      render();
+      showToast('마이크 권한을 허용해 주세요. (브라우저·앱 권한 확인)', 'error');
+    }
+  }
+
+  function stopAiAudioRecording(silent = false) {
+    const mr = voiceMediaRec;
+    if (!mr) {
+      releaseMediaStream();
+      S.voiceListening = false;
+      S.voiceStopping = false;
+      if (!silent && S.activeTab === 'counseling') render();
+      return;
+    }
+    if (silent) {
+      try { mr.onstop = null; if (mr.state !== 'inactive') mr.stop(); } catch {}
+      releaseMediaStream();
+      S.voiceListening = false;
+      S.voiceStopping = false;
+      S.voiceStatusMsg = '';
+      return;
+    }
+    if (S.voiceStopping) return;
+    S.voiceStopping = true;
+    S.voiceStatusMsg = '⏳ AI가 녹음 내용을 텍스트로 변환하는 중...';
+    updateVoiceLiveUi();
+    mr.onstop = async () => {
+      const chunks = [...voiceMediaChunks];
+      const mime = mr.mimeType || 'audio/webm';
+      releaseMediaStream();
+      try {
+        const blob = new Blob(chunks, { type: mime });
+        if (!blob.size) throw new Error('녹음된 데이터가 없습니다.');
+        const text = await transcribeAudioWithGemini(blob);
+        commitVoiceChunk(text);
+        S.voiceListening = false;
+        S.voiceStopping = false;
+        S.voiceStatusMsg = '';
+        S.voiceDiagMsg = '';
+        if (S.activeTab === 'counseling') render();
+        showToast('✓ AI 음성 변환 결과를 상담창에 입력했습니다.', 'success');
+      } catch (err) {
+        S.voiceListening = false;
+        S.voiceStopping = false;
+        S.voiceStatusMsg = '';
+        if (S.activeTab === 'counseling') render();
+        showToast(err?.message || 'AI 음성 변환에 실패했습니다.', 'error');
+      }
+    };
+    try {
+      if (mr.state !== 'inactive') mr.stop();
+      else mr.onstop();
+    } catch {
+      releaseMediaStream();
+      S.voiceListening = false;
+      S.voiceStopping = false;
+      render();
+    }
+  }
+
   function finishVoiceSession(opts = {}) {
+    clearTimeout(voiceStopDelayTimer);
     clearTimeout(voiceStopTimer);
+    voiceStopDelayTimer = null;
     voiceStopTimer = null;
     if (S.voiceInterim) {
       if (commitVoiceChunk(S.voiceInterim)) voiceSessionCommitted = true;
     } else {
       const ta0 = root.querySelector('#cn-text');
-      if (ta0) S.cnDraft = ta0.value;
+      if (ta0 && !S.voiceListening) S.cnDraft = ta0.value;
     }
     const hadNew = voiceSessionCommitted;
     const started = voiceEverStarted;
     const heard = voiceEverHeard;
+    const resCnt = voiceResultCount;
+    const lastErr = voiceLastError;
     S.voiceListening = false;
     S.voiceStopping = false;
     S.voiceStatusMsg = '';
@@ -4078,8 +4308,20 @@
         voiceRecog.onend = null;
         voiceRecog.onstart = null;
         voiceRecog.onspeechstart = null;
+        voiceRecog.onspeechend = null;
+        voiceRecog.onnomatch = null;
       } catch {}
       voiceRecog = null;
+    }
+    if (!opts.silent) {
+      if (hadNew) {
+        S.voiceDiagMsg = '';
+      } else if (!opts.toastMsg) {
+        const diagTag = `[진단: 시작${started ? '✓' : '✕'} · 말소리${heard ? '✓' : '✕'} · 결과${resCnt}${lastErr ? ` · 오류:${lastErr}` : ''}]`;
+        S.voiceDiagMsg = heard
+          ? `이 기기의 브라우저 음성엔진이 말소리를 감지했으나 텍스트 결과를 반환하지 않았습니다. ${diagTag} 아래 입력창의 키보드 마이크(🎙️)를 쓰시거나 [연동] 탭에서 AI 음성 녹음을 연결하면 100% 정확히 입력됩니다.`
+          : `마이크에서 말소리가 감지되지 않았습니다. ${diagTag}`;
+      }
     }
     if (!opts.silent && S.activeTab === 'counseling') {
       render();
@@ -4092,17 +4334,21 @@
       if (hadNew) {
         showToast('✓ 음성 입력 내용을 상담창에 반영했습니다.', 'success');
       } else if (!started && isSamsungBrowser) {
-        showToast('삼성 인터넷에서는 웹 음성인식이 제한될 수 있습니다. Chrome 앱 또는 키보드 마이크(🎙️)를 이용해 주세요.', 'error');
+        showToast('삼성 인터넷에서는 웹 음성인식이 제한될 수 있습니다. 키보드 마이크(🎙️) 또는 AI 녹음을 이용해 주세요.', 'error');
       } else if (!heard) {
-        showToast('말소리가 감지되지 않았습니다. 마이크 권한 확인 후 다시 시도하거나 키보드 마이크(🎙️)를 이용해 주세요.', 'info');
+        showToast('말소리가 감지되지 않았습니다. 마이크 권한 확인 후 다시 시도해 주세요.', 'info');
       } else {
-        showToast('음성이 텍스트로 변환되지 않았습니다. 잠시 멈췄다 정지하거나 키보드 마이크(🎙️)를 이용해 주세요.', 'info');
+        showToast('기기의 웹 음성엔진이 텍스트를 반환하지 않았습니다. 아래 안내 버튼(키보드 마이크 / AI 녹음)을 이용해 주세요.', 'info');
       }
     }
     voiceSessionCommitted = false;
   }
 
   function stopCounselingVoice(silent = false) {
+    if (voiceMediaRec) {
+      stopAiAudioRecording(silent);
+      return;
+    }
     if (silent || !voiceRecog) {
       if (voiceRecog) {
         try {
@@ -4116,23 +4362,30 @@
       return;
     }
     if (S.voiceStopping) return;
-    // CRITICAL: Keep onresult & onend attached while calling stop()!
-    // Android Chrome & iOS Safari often emit the final Korean transcript AFTER rec.stop() is called.
     S.voiceStopping = true;
-    S.voiceStatusMsg = '⏳ 음성 텍스트 변환 마무리 중...';
+    S.voiceStatusMsg = '⏳ 말씀 마무리 변환 중... (잠시만 기다려 주세요)';
     updateVoiceLiveUi();
-    try {
-      voiceRecog.stop();
-    } catch {
-      finishVoiceSession({ silent: false });
-      return;
-    }
+
+    clearTimeout(voiceStopDelayTimer);
     clearTimeout(voiceStopTimer);
-    voiceStopTimer = setTimeout(() => {
-      if (S.voiceListening || S.voiceStopping) {
-        finishVoiceSession({ silent: false });
-      }
-    }, 1800);
+    // CRITICAL Android Chrome Fix:
+    // Calling rec.stop() immediately on Android cancels the in-flight SpeechRecognizer session and drops onresult.
+    // Wait 1200ms first so Android's natural silence detector finishes and emits onresult -> onend!
+    const triggerStopNow = () => {
+      if (!voiceRecog || !S.voiceStopping) return;
+      try { voiceRecog.stop(); } catch { finishVoiceSession({ silent: false }); }
+    };
+    if (isAndroidBrowser && !voiceSessionCommitted && !S.voiceInterim) {
+      voiceStopDelayTimer = setTimeout(triggerStopNow, 1200);
+      voiceStopTimer = setTimeout(() => {
+        if (S.voiceListening || S.voiceStopping) finishVoiceSession({ silent: false });
+      }, 2800);
+    } else {
+      triggerStopNow();
+      voiceStopTimer = setTimeout(() => {
+        if (S.voiceListening || S.voiceStopping) finishVoiceSession({ silent: false });
+      }, 1800);
+    }
   }
 
   function toggleCounselingVoice() {
@@ -4140,13 +4393,21 @@
       stopCounselingVoice(false);
       return;
     }
+    if (S.cfg.geminiApiKey) {
+      startAiAudioRecording();
+      return;
+    }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
-      showToast('이 브라우저는 웹 음성 인식을 지원하지 않습니다. 키보드 마이크(🎙️) 버튼을 이용해 주세요.', 'error');
+      S.voiceDiagMsg = '이 브라우저는 웹 음성 인식을 지원하지 않습니다. 키보드 마이크(🎙️)를 쓰시거나 [연동] 탭에서 AI 음성 녹음을 연결해 주세요.';
+      render();
+      showToast('이 브라우저는 웹 음성 인식을 지원하지 않습니다.', 'error');
       return;
     }
     const ta0 = root.querySelector('#cn-text');
-    if (ta0) S.cnDraft = ta0.value;
+    if (ta0) { S.cnDraft = ta0.value; voiceBaseDraft = ta0.value; }
+    else { voiceBaseDraft = S.cnDraft || ''; }
+    S.voiceDiagMsg = '';
     S.voiceListening = true;
     S.voiceStopping = false;
     S.voiceInterim = '';
@@ -4154,6 +4415,8 @@
     voiceSessionCommitted = false;
     voiceEverStarted = false;
     voiceEverHeard = false;
+    voiceResultCount = 0;
+    voiceLastError = '';
     voiceSilentEndCount = 0;
     let lastRestartAt = 0;
 
@@ -4162,7 +4425,6 @@
       try {
         const rec = new SR();
         rec.lang = 'ko-KR';
-        // Android Chrome works far more reliably with single-utterance + auto-restart; iOS Safari supports continuous=true
         rec.continuous = !isAndroidBrowser;
         rec.interimResults = true;
         rec.maxAlternatives = 1;
@@ -4172,7 +4434,7 @@
           voiceEverStarted = true;
           voiceSilentEndCount = 0;
           if (!S.voiceStopping) {
-            S.voiceStatusMsg = '🎤 듣는 중... (정지를 누르면 마무리 변환됩니다)';
+            S.voiceStatusMsg = '🎤 듣는 중... (말씀 후 1초 쉬면 자동 입력됩니다)';
             updateVoiceLiveUi();
           }
         };
@@ -4183,8 +4445,18 @@
             updateVoiceLiveUi();
           }
         };
+        rec.onspeechend = () => {
+          if (!S.voiceStopping) {
+            S.voiceStatusMsg = '⏳ 음성 텍스트 변환 중...';
+            updateVoiceLiveUi();
+          }
+        };
+        rec.onnomatch = () => {
+          voiceLastError = 'no-match';
+        };
         rec.onresult = (ev) => {
           voiceEverHeard = true;
+          voiceResultCount += 1;
           const finalParts = [];
           const interimParts = [];
           const startIdx = Math.max(ev.resultIndex || 0, sessionFinalIdx);
@@ -4207,9 +4479,13 @@
           if (interimTxt) S.voiceInterim = interimTxt;
           else if (finalTxt) S.voiceInterim = '';
           updateVoiceLiveUi();
+          if (S.voiceStopping && finalTxt) {
+            finishVoiceSession({ silent: false });
+          }
         };
         rec.onerror = (err) => {
           const code = String(err?.error || '');
+          if (code && code !== 'no-speech') voiceLastError = code;
           if (code === 'not-allowed' || code === 'service-not-allowed') {
             finishVoiceSession({
               silent: false,
@@ -4223,14 +4499,13 @@
           } else if (code === 'network') {
             finishVoiceSession({ silent: false, toastMsg: '음성 인식 네트워크 오류가 발생했습니다. 인터넷 연결을 확인해 주세요.', toastTone: 'error' });
           } else if (code === 'language-not-supported') {
-            finishVoiceSession({ silent: false, toastMsg: '한국어 음성 인식을 지원하지 않는 환경입니다. Chrome 또는 키보드 마이크를 이용해 주세요.', toastTone: 'error' });
+            finishVoiceSession({ silent: false, toastMsg: '한국어 음성 인식을 지원하지 않는 환경입니다. 키보드 마이크 또는 AI 녹음을 이용해 주세요.', toastTone: 'error' });
           } else if (code === 'no-speech' && !S.voiceStopping) {
             S.voiceStatusMsg = '🎤 소리를 기다리는 중... 말씀해 주세요';
             updateVoiceLiveUi();
           }
         };
         rec.onend = () => {
-          // Always commit any pending interim text right as the recognizer finishes
           if (S.voiceInterim) {
             if (commitVoiceChunk(S.voiceInterim)) voiceSessionCommitted = true;
             S.voiceInterim = '';
@@ -4245,8 +4520,8 @@
               finishVoiceSession({
                 silent: false,
                 toastMsg: isSamsungBrowser
-                  ? '삼성 인터넷에서는 웹 음성인식이 차단될 수 있습니다. Chrome 브라우저 또는 키보드 마이크(🎙️)를 이용해 주세요.'
-                  : '브라우저 음성 인식이 시작되지 않았습니다. 마이크 권한 또는 키보드 마이크(🎙️)를 이용해 주세요.',
+                  ? '삼성 인터넷에서는 웹 음성인식이 차단될 수 있습니다. 키보드 마이크(🎙️) 또는 AI 녹음을 이용해 주세요.'
+                  : '브라우저 음성 인식이 시작되지 않았습니다. 키보드 마이크(🎙️) 또는 AI 녹음을 이용해 주세요.',
                 toastTone: 'error',
               });
               return;
@@ -4265,7 +4540,6 @@
         finishVoiceSession({ silent: false, toastMsg: '음성 인식을 시작할 수 없습니다. 키보드 마이크(🎙️)를 이용해 주세요.', toastTone: 'error' });
       }
     };
-    // Call startSession() synchronously BEFORE render() so iOS Safari & Android Chrome preserve user-gesture activation
     startSession();
     render();
   }

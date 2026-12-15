@@ -1,5 +1,5 @@
 /* Smart Teacher Studio Mobile — PWA Service Worker (Network-First App Shell) */
-const CACHE_NAME = 'sts-mobile-pwa-v20261215m1';
+const CACHE_NAME = 'sts-mobile-pwa-v20261215m2';
 const APP_SHELL = [
   './',
   './index.html',
