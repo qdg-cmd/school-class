@@ -124,6 +124,9 @@ html, body {
   padding: 8px 12px;
   font-size: 12.5px;
   font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   text-decoration: none;
   font-family: inherit;
@@ -194,6 +197,7 @@ html, body {
 
 .m-input, .m-select, .m-textarea {
   width: 100%;
+  min-width: 0;
   border: 1px solid #cbd5e1;
   border-radius: 10px;
   padding: 9px 11px;
@@ -217,6 +221,8 @@ html, body {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: #f1f5f9;
   color: #334155;
 }
@@ -739,4 +745,109 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.m-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.m-card-title {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-date-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.m-date-bar input[type="date"] {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 6px;
+  text-align: center;
+  font-weight: 800;
+  font-size: 13px;
+}
+
+.m-sync-chip {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.m-sms-st-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.m-sms-st-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 5px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.m-sms-st-chip.is-on {
+  background: #e0f2fe;
+  border-color: var(--sky);
+  color: #0369a1;
+  font-weight: 900;
+}
+
+.m-call-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 800;
+  font-size: 14px;
+}
+
+.m-call-option.is-parent {
+  background: #f0f9ff;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+.m-call-option.is-student {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #047857;
+}
+
+.m-call-option.is-disabled {
+  opacity: 0.52;
+  pointer-events: none;
 }
