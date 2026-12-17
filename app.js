@@ -569,6 +569,7 @@
     attSearch: '',
     quickAttMode: false,
     todoFilter: 'pending', // pending | done | all
+    todoEditId: '',
     cnSearch: '',
     cnStudentKey: '',
     cnPickerOpen: false,
@@ -2948,19 +2949,38 @@
         </div>
         ${shown.length === 0
           ? '<div class="m-empty">표시할 할일이 없습니다.</div>'
-          : shown.map((td) => `
-            <div class="m-student-item">
-              <label style="display:flex;align-items:center;gap:8px;flex:1;cursor:pointer;">
-                <input type="checkbox" data-td-tog="${esc(td.id)}" ${td.completed ? 'checked' : ''} style="width:18px;height:18px;" />
-                <div>
-                  <div style="font-weight:800;${td.completed ? 'text-decoration:line-through;color:#94a3b8;' : ''}">${esc(td.title)}</div>
-                  <div style="font-size:11px;color:#64748b;">
-                    ${td.dueDate ? `마감 ${esc(td.dueDate)}` : ''} ${td.studentName ? `· ${esc(td.studentName)}` : ''}
+          : shown.map((td) => {
+            if (S.todoEditId === td.id) {
+              return `
+                <div class="m-student-item" style="flex-direction:column;align-items:stretch;gap:7px;background:#f0f9ff;border-color:#38bdf8;">
+                  <input id="td-ed-title" class="m-input" value="${esc(td.title)}" placeholder="할일 제목" />
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                    <input type="date" id="td-ed-due" class="m-input" value="${esc(td.dueDate || '')}" />
+                    <input id="td-ed-st" class="m-input" value="${esc(td.studentName || '')}" placeholder="연계 학생 (선택)" />
                   </div>
+                  <div style="display:flex;justify-content:flex-end;gap:6px;">
+                    <button type="button" class="m-btn m-btn-sm" id="td-ed-cancel">취소</button>
+                    <button type="button" class="m-btn m-btn-sm m-btn-primary" id="td-ed-save">저장 · 동기화</button>
+                  </div>
+                </div>`;
+            }
+            return `
+              <div class="m-student-item">
+                <label style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;cursor:pointer;">
+                  <input type="checkbox" data-td-tog="${esc(td.id)}" ${td.completed ? 'checked' : ''} style="width:18px;height:18px;flex-shrink:0;" />
+                  <div style="min-width:0;flex:1;">
+                    <div style="font-weight:800;${td.completed ? 'text-decoration:line-through;color:#94a3b8;' : ''}">${esc(td.title)}</div>
+                    <div style="font-size:11px;color:#64748b;">
+                      ${td.dueDate ? `마감 ${esc(td.dueDate)}` : ''} ${td.studentName ? `· ${esc(td.studentName)}` : ''}
+                    </div>
+                  </div>
+                </label>
+                <div style="display:flex;gap:4px;flex-shrink:0;">
+                  <button type="button" class="m-btn m-btn-sm m-btn-soft-sky" data-td-edit="${esc(td.id)}">수정</button>
+                  <button type="button" class="m-btn m-btn-sm m-btn-soft-rose" data-td-del="${esc(td.id)}">삭제</button>
                 </div>
-              </label>
-              <button class="m-btn m-btn-sm m-btn-soft-rose" data-td-del="${esc(td.id)}">삭제</button>
-            </div>`).join('')}
+              </div>`;
+          }).join('')}
       </div>`;
   }
 
@@ -3745,9 +3765,36 @@
           } catch (err) { showToast(err.message, 'error'); render(); }
         };
       });
+      root.querySelectorAll('[data-td-edit]').forEach((b) => {
+        b.onclick = () => { S.todoEditId = b.dataset.tdEdit; render(); const inp = root.querySelector('#td-ed-title'); if (inp) inp.focus(); };
+      });
+      const tdEdCancel = root.querySelector('#td-ed-cancel');
+      if (tdEdCancel) tdEdCancel.onclick = () => { S.todoEditId = ''; render(); };
+      const tdEdSave = root.querySelector('#td-ed-save');
+      if (tdEdSave) tdEdSave.onclick = async () => {
+        const title = (root.querySelector('#td-ed-title')?.value || '').trim();
+        if (!title) { showToast('할일 제목을 입력하세요.', 'error'); return; }
+        const dueDate = root.querySelector('#td-ed-due')?.value || '';
+        const studentName = (root.querySelector('#td-ed-st')?.value || '').trim();
+        const tid = S.todoEditId;
+        S.todoEditId = '';
+        try {
+          await saveTodoMutation((list) => {
+            const target = list.find((t) => t.id === tid);
+            if (target) {
+              target.title = title;
+              target.dueDate = dueDate;
+              target.studentName = studentName;
+              target.updatedAt = utcNowIso();
+            }
+          });
+          showToast('할일을 수정하고 시트에 동기화했습니다.', 'success');
+        } catch (err) { showToast(err.message, 'error'); render(); }
+      };
       root.querySelectorAll('[data-td-del]').forEach((b) => {
         b.onclick = async () => {
           const tid = b.dataset.tdDel;
+          if (S.todoEditId === tid) S.todoEditId = '';
           try {
             await saveTodoMutation((list) => {
               const target = list.find((t) => t.id === tid);
