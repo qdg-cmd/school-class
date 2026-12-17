@@ -947,7 +947,7 @@
         updatedAt: updatedAt || '1970-01-01T00:00:00Z',
         status: status.toLowerCase() === 'deleted' ? 'deleted' : 'active',
       };
-      if (!byId[rid] || item.updatedAt >= byId[rid].updatedAt) byId[rid] = item;
+      if (!byId[rid] || parseTsEpoch(item.updatedAt) >= parseTsEpoch(byId[rid].updatedAt)) byId[rid] = item;
     });
     return Object.values(byId).sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
   }
@@ -1324,12 +1324,13 @@
       const sid = S.cfg.sheetId;
       const gOpts = { interactive };
       await ensureSheetTabs(sid, ['출결기록', '출결상세'], gOpts);
-      // Single read-before-write merge for the entire batch
+      // Sheet-first read-before-write: start from live Google Sheet and apply ONLY queued Mobile mutations
       const remoteRows = await readSheetValues(sid, '출결상세!A1:N3000', gOpts);
       const mergedMap = parseAttDetailRows(remoteRows);
-      for (const [k, v] of Object.entries(S.attMap)) {
-        if (!mergedMap[k] || parseTsEpoch(v.updatedAt) >= parseTsEpoch(mergedMap[k].updatedAt)) {
-          mergedMap[k] = v;
+      for (const q of batch) {
+        const curRemote = mergedMap[q.key];
+        if (!curRemote || parseTsEpoch(q.updatedAt) >= parseTsEpoch(curRemote.updatedAt)) {
+          applyAttendanceRecordToMap(mergedMap, q.student, q.date, q.patchOrDelete, q.updatedAt);
         }
       }
       // Write detail and summary sheets in parallel to minimize latency
@@ -1392,13 +1393,8 @@
     }
     const sid = S.cfg.sheetId;
     await ensureSheetTabs(sid, ['할일관리']);
-    const remote = parseTodoRows(await readSheetValues(sid, '할일관리!A1:G1500'));
-    const byId = {};
-    for (const t of remote) byId[t.id] = t;
-    for (const t of S.todos) {
-      if (!byId[t.id] || t.updatedAt > byId[t.id].updatedAt) byId[t.id] = t;
-    }
-    const mergedList = Object.values(byId);
+    // Sheet-first: start from live Google Sheet rows so direct Sheet / PC edits & deletions are never overwritten
+    const mergedList = parseTodoRows(await readSheetValues(sid, '할일관리!A1:G1500'));
     mutator(mergedList);
     await writeSheetValues(sid, '할일관리', buildTodoRows(mergedList));
     S.todos = mergedList;
@@ -1415,13 +1411,8 @@
     }
     const sid = S.cfg.sheetId;
     await ensureSheetTabs(sid, ['상담일지', '상담상세']);
-    const remote = parseCounselingRows(await readSheetValues(sid, '상담상세!A1:I2000'));
-    const byId = {};
-    for (const c of remote) byId[c.id] = c;
-    for (const c of S.counseling) {
-      if (!byId[c.id] || c.updatedAt > byId[c.id].updatedAt) byId[c.id] = c;
-    }
-    const mergedList = Object.values(byId);
+    // Sheet-first: start from live Google Sheet rows so direct Sheet / PC edits & deletions are never overwritten
+    const mergedList = parseCounselingRows(await readSheetValues(sid, '상담상세!A1:I2000'));
     mutator(mergedList);
     mergedList.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     await Promise.all([
@@ -4666,6 +4657,16 @@
     if (S.attQueue.length > 0 && S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
       scheduleAttendanceFlush(400);
     }
+  });
+  let lastMobileAutoPullAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || S.demoMode || S.busy || S.voiceListening) return;
+    if (!S.user || !S.accessToken || Date.now() >= S.tokenExpiresAt - 60000 || !S.cfg.sheetId) return;
+    if (modalRoot.innerHTML.trim()) return;
+    if (Date.now() - lastMobileAutoPullAt < 10000) return;
+    lastMobileAutoPullAt = Date.now();
+    if (S.attQueue.length > 0) flushAttendanceQueue({ interactive: false });
+    else syncAllFromGoogle(true, false);
   });
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
