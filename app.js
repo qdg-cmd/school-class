@@ -1020,9 +1020,21 @@
         return;
       }
       if (k === '__학사__') {
-        const d = String(r[1] || '').trim().slice(0, 10);
+        const rawD = String(r[1] || '').trim();
         const title = String(r[2] || '').trim();
-        if (d && title) schoolEvents.push({ date: d, title, source: String(r[3] || 'neis').trim() });
+        if (rawD && title) {
+          const parts = rawD.split('~');
+          const dStart = (parts[0] || '').trim().slice(0, 10);
+          const dEnd = ((parts[1] || parts[0]) || '').trim().slice(0, 10);
+          if (dStart) {
+            schoolEvents.push({
+              date: dStart,
+              endDate: dEnd >= dStart ? dEnd : dStart,
+              title,
+              source: String(r[3] || 'neis').trim(),
+            });
+          }
+        }
         return;
       }
       if (k === '__교시시각__') {
@@ -2430,6 +2442,136 @@
     drawSmsModal();
   }
 
+  function openQrGeneratorModal(initialText = '', initialTitle = '') {
+    try { window.history.pushState({ stsModal: true, tab: S.activeTab }, ''); } catch {}
+    let qrText = String(initialText || '').trim() || `${window.location.origin}${window.location.pathname}`;
+    let qrTitle = String(initialTitle || '').trim();
+    let qrColor = '#0f172a';
+    const colors = [
+      { hex: '#0f172a', lbl: '블랙' },
+      { hex: '#0369a1', lbl: '블루' },
+      { hex: '#047857', lbl: '그린' },
+      { hex: '#4338ca', lbl: '인디고' },
+    ];
+
+    const renderPreview = () => {
+      const box = modalRoot.querySelector('#m-qr-preview');
+      if (!box) return;
+      if (!window.MobileQR) {
+        box.innerHTML = '<div style="color:#be123c;font-size:12px;">QR 모듈을 불러오지 못했습니다.</div>';
+        return;
+      }
+      const txt = String(qrText || '').trim();
+      if (!txt) {
+        box.innerHTML = '<div style="color:#94a3b8;font-size:12.5px;padding:36px 8px;">링크나 문구를 입력하면 즉시 QR 코드가 생성됩니다.</div>';
+        return;
+      }
+      try {
+        box.innerHTML = window.MobileQR.renderSvg(txt, { fg: qrColor, bg: '#ffffff', title: qrTitle });
+      } catch (err) {
+        box.innerHTML = `<div style="color:#be123c;font-size:12px;padding:18px;">${esc(err.message || 'QR 생성 오류')}</div>`;
+      }
+    };
+
+    const drawQrModal = () => {
+      const sheetUrl = S.cfg.sheetId ? `https://docs.google.com/spreadsheets/d/${S.cfg.sheetId}/edit` : '';
+      modalRoot.innerHTML = `
+        <div class="m-modal-bg" id="m-qr-bg">
+          <div class="m-modal" style="max-height:92vh;overflow:auto;">
+            <div class="m-row">
+              <strong style="font-size:15px;">🔗 모바일 QR 코드 생성기</strong>
+              <button type="button" class="m-btn m-btn-sm" id="m-qr-close">닫기</button>
+            </div>
+
+            <div class="m-wrap" style="gap:5px;">
+              <button type="button" class="m-btn m-btn-sm m-btn-soft-sky" id="m-qr-p-app">📱 모바일 앱 주소</button>
+              ${sheetUrl ? '<button type="button" class="m-btn m-btn-sm m-btn-soft-emerald" id="m-qr-p-sheet">📊 통합 시트</button>' : ''}
+              <button type="button" class="m-btn m-btn-sm" id="m-qr-p-clear">지우기</button>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <label style="font-size:11.5px;font-weight:800;color:#475569;">링크(URL) 또는 안내 문구</label>
+              <input id="m-qr-text" class="m-input" placeholder="https://... 또는 학생 안내 텍스트" value="${esc(qrText)}" />
+              <label style="font-size:11.5px;font-weight:800;color:#475569;">하단 제목 캡션 (선택)</label>
+              <input id="m-qr-title" class="m-input" placeholder="예: 학급 설문 참여하기" value="${esc(qrTitle)}" />
+            </div>
+
+            <div class="m-wrap" style="gap:6px;align-items:center;">
+              <span style="font-size:11.5px;font-weight:800;color:#475569;">색상:</span>
+              ${colors.map((c) => `
+                <button type="button" class="m-btn m-btn-sm ${qrColor === c.hex ? 'm-btn-primary' : ''}" data-qr-col="${c.hex}" style="${qrColor === c.hex ? '' : `border-color:${c.hex};color:${c.hex};`}">
+                  ● ${c.lbl}
+                </button>`).join('')}
+            </div>
+
+            <div id="m-qr-preview" style="width:100%;max-width:250px;margin:2px auto;padding:10px;background:#fff;border:1px solid #cbd5e1;border-radius:14px;text-align:center;"></div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <button type="button" class="m-btn m-btn-primary" id="m-qr-dl">💾 PNG 이미지 저장</button>
+              <button type="button" class="m-btn m-btn-soft-sky" id="m-qr-copy">📋 텍스트 복사</button>
+            </div>
+            <div style="font-size:11px;color:#64748b;text-align:center;">인터넷 연결 없이 오프라인에서도 즉시 고화질 QR을 생성합니다.</div>
+          </div>
+        </div>`;
+
+      renderPreview();
+      modalRoot.querySelector('#m-qr-bg').onclick = (e) => { if (e.target.id === 'm-qr-bg') modalRoot.innerHTML = ''; };
+      modalRoot.querySelector('#m-qr-close').onclick = () => { modalRoot.innerHTML = ''; };
+      const txtEl = modalRoot.querySelector('#m-qr-text');
+      const ttlEl = modalRoot.querySelector('#m-qr-title');
+      txtEl.oninput = (e) => { qrText = e.target.value; renderPreview(); };
+      ttlEl.oninput = (e) => { qrTitle = e.target.value; renderPreview(); };
+      modalRoot.querySelector('#m-qr-p-app').onclick = () => {
+        qrText = `${window.location.origin}${window.location.pathname}`;
+        qrTitle = '스마트 교무실 모바일';
+        drawQrModal();
+      };
+      const sheetBtn = modalRoot.querySelector('#m-qr-p-sheet');
+      if (sheetBtn) sheetBtn.onclick = () => {
+        qrText = sheetUrl;
+        qrTitle = S.cfg.sheetTitle || '학급 통합 구글 시트';
+        drawQrModal();
+      };
+      modalRoot.querySelector('#m-qr-p-clear').onclick = () => {
+        qrText = '';
+        qrTitle = '';
+        drawQrModal();
+      };
+      modalRoot.querySelectorAll('[data-qr-col]').forEach((b) => {
+        b.onclick = () => { qrColor = b.dataset.qrCol; drawQrModal(); };
+      });
+      modalRoot.querySelector('#m-qr-dl').onclick = () => {
+        const txt = String(qrText || '').trim();
+        if (!txt || !window.MobileQR) { showToast('QR로 만들 내용을 먼저 입력해 주세요.', 'error'); return; }
+        try {
+          const canvas = document.createElement('canvas');
+          window.MobileQR.renderToCanvas(canvas, txt, { fg: qrColor, bg: '#ffffff', title: qrTitle, size: 720 });
+          const url = canvas.toDataURL('image/png');
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `qr_${(qrTitle || 'smart_teacher').replace(/[^a-zA-Z0-9가-힣_-]/g, '_').slice(0, 24)}.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast('QR 코드 PNG 이미지를 저장했습니다.', 'success');
+        } catch (err) {
+          showToast(err.message || 'PNG 저장 실패', 'error');
+        }
+      };
+      modalRoot.querySelector('#m-qr-copy').onclick = async () => {
+        const txt = String(qrText || '').trim();
+        if (!txt) { showToast('복사할 내용이 없습니다.', 'error'); return; }
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast('내용을 클립보드에 복사했습니다.', 'success');
+        } catch {
+          showToast(txt, 'info');
+        }
+      };
+    };
+    drawQrModal();
+  }
+
   // ==================== Tab Renderers ====================
 
   function renderAttSyncChip(stKey, date) {
@@ -2517,8 +2659,58 @@
     window.scrollTo(0, 0);
   }
 
+  function eventTimeSortKey(ev) {
+    const t = String(ev?.time || '').trim();
+    if (!t || t === '종일') return '00:00';
+    const m = t.match(/(\d{1,2}):(\d{2})/);
+    if (m) return `${String(m[1]).padStart(2, '0')}:${m[2]}`;
+    return '23:59';
+  }
+
+  function sortEventsChrono(list) {
+    return [...(list || [])].sort((a, b) =>
+      String(a.date || '').localeCompare(String(b.date || ''))
+      || eventTimeSortKey(a).localeCompare(eventTimeSortKey(b))
+      || (b.prio || 0) - (a.prio || 0)
+      || String(a.title || '').localeCompare(String(b.title || ''))
+    );
+  }
+
+  function sortTodosChrono(list) {
+    return [...(list || [])].sort((a, b) => {
+      if (Boolean(a.completed) !== Boolean(b.completed)) return a.completed ? 1 : -1;
+      const da = String(a.dueDate || '').trim() || '9999-99-99';
+      const db = String(b.dueDate || '').trim() || '9999-99-99';
+      return da.localeCompare(db) || String(a.title || '').localeCompare(String(b.title || ''));
+    });
+  }
+
+  function compressMobileScheduleEvents(list) {
+    const sorted = sortEventsChrono(list);
+    const out = [];
+    for (const ev of sorted) {
+      const start = String(ev.date || '').slice(0, 10);
+      const end = String(ev.endDate || start).slice(0, 10) >= start ? String(ev.endDate || start).slice(0, 10) : start;
+      const isAllDay = !ev.time || ev.time === '종일';
+      const prev = out[out.length - 1];
+      if (
+        isAllDay
+        && prev
+        && (!prev.time || prev.time === '종일')
+        && prev.kind === ev.kind
+        && normalizeEventKey(prev.title) === normalizeEventKey(ev.title)
+        && shiftDate(prev.endDate || prev.date, 1) >= start
+      ) {
+        if (end > (prev.endDate || prev.date)) prev.endDate = end;
+        continue;
+      }
+      out.push({ ...ev, date: start, endDate: end });
+    }
+    return sortEventsChrono(out);
+  }
+
   function getUnifiedScheduleEvents(opts = {}) {
-    const { fromDate = '', toDate = '' } = opts;
+    const { fromDate = '', toDate = '', expandRanges = false } = opts;
     const td = todayStr();
     const pendingTodos = S.todos.filter((t) => t.status !== 'deleted' && !t.completed);
     const todoTitleSet = new Set(pendingTodos.map((t) => `${t.dueDate || ''}|${normalizeEventKey(t.title)}`));
@@ -2528,20 +2720,35 @@
     for (const h of Object.values(hMap)) {
       if (fromDate && h.date < fromDate) continue;
       if (toDate && h.date > toDate) continue;
-      raw.push({ date: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4, kind: 'holiday' });
+      raw.push({ date: h.date, endDate: h.date, title: h.name, tag: '공휴일', bg: '#ffe4e6', fg: '#be123c', prio: 4, kind: 'holiday' });
     }
     for (const ev of [...(S.schoolEvents || []), ...(S.neisSchoolEvents || [])]) {
-      const d = String(ev.date || '').slice(0, 10);
-      if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
+      const dStart = String(ev.date || '').slice(0, 10);
+      const dEndRaw = String(ev.endDate || dStart).slice(0, 10);
+      const dEnd = dEndRaw >= dStart ? dEndRaw : dStart;
+      if (!dStart) continue;
+      if (fromDate && dEnd < fromDate) continue;
+      if (toDate && dStart > toDate) continue;
       const cleanT = stripEventPrefix(ev.title);
       if (!cleanT) continue;
-      raw.push({ date: d, title: cleanT, tag: '학사', bg: '#e0e7ff', fg: '#3730a3', prio: 3, kind: 'school' });
+      if (expandRanges && dEnd > dStart) {
+        let cur = fromDate && fromDate > dStart ? fromDate : dStart;
+        const limitEnd = toDate && toDate < dEnd ? toDate : dEnd;
+        let guard = 0;
+        while (cur <= limitEnd && guard < 90) {
+          raw.push({ date: cur, endDate: cur, title: cleanT, tag: '학사', bg: '#e0e7ff', fg: '#3730a3', prio: 3, kind: 'school' });
+          cur = shiftDate(cur, 1);
+          guard += 1;
+        }
+      } else {
+        raw.push({ date: dStart, endDate: dEnd, title: cleanT, tag: '학사', bg: '#e0e7ff', fg: '#3730a3', prio: 3, kind: 'school' });
+      }
     }
     for (const adm of S.admissions || []) {
       if (adm[0] !== '일정') continue;
       const d = String(adm[1] || '').slice(0, 10);
       if (!d || (fromDate && d < fromDate) || (toDate && d > toDate)) continue;
-      raw.push({ date: d, title: stripEventPrefix(adm[2]), tag: adm[3] || '대입', bg: '#ede9fe', fg: '#6d28d9', prio: 3, kind: 'admission' });
+      raw.push({ date: d, endDate: d, title: stripEventPrefix(adm[2]), tag: adm[3] || '대입', bg: '#ede9fe', fg: '#6d28d9', prio: 3, kind: 'admission' });
     }
     for (const ev of S.calendarEvents || []) {
       const d = String(ev.date || '').slice(0, 10);
@@ -2555,6 +2762,7 @@
       raw.push({
         id: ev.id,
         date: d,
+        endDate: d,
         time: ev.time || '종일',
         title: cleanT,
         tag,
@@ -2564,14 +2772,15 @@
         kind: 'google',
       });
     }
-    return dedupScheduleItems(raw).sort((a, b) => (a.date || '').localeCompare(b.date || '') || (b.prio || 0) - (a.prio || 0));
+    const deduped = dedupScheduleItems(raw);
+    return expandRanges ? sortEventsChrono(deduped) : compressMobileScheduleEvents(deduped);
   }
 
   function renderHomeTab() {
     const td = todayStr();
     const activeRecs = Object.values(S.attMap).filter((r) => r.status !== 'deleted');
     const todayRecs = activeRecs.filter((r) => r.date === td);
-    const pendingTodos = S.todos.filter((t) => t.status !== 'deleted' && !t.completed);
+    const pendingTodos = sortTodosChrono(S.todos.filter((t) => t.status !== 'deleted' && !t.completed));
     const dowNames = ['일', '월', '화', '수', '목', '금', '토'];
     const nowDow = new Date(`${td}T00:00:00`).getDay();
     const ttDay = nowDow >= 1 && nowDow <= 5 ? dowNames[nowDow] : '월';
@@ -2648,6 +2857,7 @@
         </div>
         <div class="m-wrap">
           <button class="m-btn m-btn-sm" id="mh-go-att" style="background:#38bdf8;border-color:#38bdf8;color:#0f172a;font-weight:900;">출결 입력 바로가기 →</button>
+          <button class="m-btn m-btn-sm" id="mh-open-qr" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;">🔗 QR 생성</button>
           ${!S.user ? `<button class="m-btn m-btn-sm" id="mh-go-sync" style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.3);color:#fff;">구글 연동/로그인</button>` : ''}
         </div>
       </div>
@@ -2917,9 +3127,9 @@
 
   function renderTodosTab() {
     const active = S.todos.filter((t) => t.status !== 'deleted');
-    const pending = active.filter((t) => !t.completed);
-    const done = active.filter((t) => t.completed);
-    const shown = S.todoFilter === 'pending' ? pending : S.todoFilter === 'done' ? done : active;
+    const pending = sortTodosChrono(active.filter((t) => !t.completed));
+    const done = sortTodosChrono(active.filter((t) => t.completed));
+    const shown = S.todoFilter === 'pending' ? pending : S.todoFilter === 'done' ? done : sortTodosChrono(active);
 
     return `
       <div class="m-card">
@@ -3092,14 +3302,15 @@
     const firstDow = new Date(yr, mo, 1).getDay();
     const hMap = { ...getKrHolidaysMap(yr - 1), ...getKrHolidaysMap(yr), ...getKrHolidaysMap(yr + 1) };
 
-    const monthEvents = getUnifiedScheduleEvents({ fromDate: monthStart, toDate: monthEnd });
-    const upcomingEvents = getUnifiedScheduleEvents({ fromDate: td, toDate: shiftDate(td, 180) });
+    const monthEvents = getUnifiedScheduleEvents({ fromDate: monthStart, toDate: monthEnd, expandRanges: true });
+    const monthCompactEvents = getUnifiedScheduleEvents({ fromDate: monthStart, toDate: monthEnd, expandRanges: false });
+    const upcomingEvents = getUnifiedScheduleEvents({ fromDate: td, toDate: shiftDate(td, 180), expandRanges: false });
     const byDate = {};
     for (const ev of monthEvents) {
       (byDate[ev.date] = byDate[ev.date] || []).push(ev);
     }
     const listEvents = S.schedView === 'calendar'
-      ? (S.schedSelectedDate ? (byDate[S.schedSelectedDate] || []) : monthEvents)
+      ? (S.schedSelectedDate ? (byDate[S.schedSelectedDate] || []) : monthCompactEvents)
       : upcomingEvents;
 
     let calCells = '';
@@ -3205,7 +3416,7 @@
                   <span class="m-pill" style="background:${ev.bg || '#e0e7ff'};color:${ev.fg || '#3730a3'};">${esc(ev.tag)}</span>
                   <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ev.title)}</strong>
                 </div>
-                <div style="font-size:11.5px;color:#64748b;margin-top:2px;">${esc(formatDateDay(ev.date))}${ev.time && ev.time !== '종일' ? ` · ${esc(ev.time)}` : ''}</div>
+                <div style="font-size:11.5px;color:#64748b;margin-top:2px;">${esc(formatDateDay(ev.date))}${ev.endDate && ev.endDate > ev.date ? ` ~ ${esc(formatDateDay(ev.endDate))}` : ''}${ev.time && ev.time !== '종일' ? ` · ${esc(ev.time)}` : ''}</div>
               </div>
               ${ev.kind === 'google' && ev.id ? `<button class="m-btn m-btn-sm m-btn-soft-rose" data-cal-del="${esc(ev.id)}">삭제</button>` : ''}
             </div>`).join('')}
@@ -3300,6 +3511,16 @@
                 <button class="m-btn m-btn-sm ${S.cfg.sheetId === f.id ? 'm-btn-emerald' : 'm-btn-soft-sky'}" data-pick-sheet="${esc(f.id)}" data-pick-title="${esc(f.name)}">${S.cfg.sheetId === f.id ? '선택됨' : '선택'}</button>
               </div>`).join('')}
         </div>` : ''}
+
+      <div class="m-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <div class="m-row">
+          <div>
+            <strong style="font-size:14px;color:#0f172a;">🔗 모바일 QR 코드 생성기</strong>
+            <div style="font-size:11.5px;color:#64748b;margin-top:2px;">설문·수업 링크·안내 문구를 오프라인에서 즉시 QR 이미지로 저장</div>
+          </div>
+          <button type="button" class="m-btn m-btn-sm m-btn-primary" id="sy-open-qr">QR 만들기</button>
+        </div>
+      </div>
 
       <div class="m-card">
         <div class="m-row">
@@ -3566,6 +3787,8 @@
     if (S.activeTab === 'home') {
       const goAtt = root.querySelector('#mh-go-att');
       if (goAtt) goAtt.onclick = () => navigateTab('attendance');
+      const openQrHome = root.querySelector('#mh-open-qr');
+      if (openQrHome) openQrHome.onclick = () => openQrGeneratorModal();
       const goSync = root.querySelector('#mh-go-sync');
       if (goSync) goSync.onclick = () => navigateTab('sync');
       const mealPrev = root.querySelector('#mh-meal-prev');
@@ -3983,6 +4206,8 @@
       };
       const pwaCardBtn = root.querySelector('#pwa-install-card-btn');
       if (pwaCardBtn) pwaCardBtn.onclick = triggerPwaInstall;
+      const syOpenQr = root.querySelector('#sy-open-qr');
+      if (syOpenQr) syOpenQr.onclick = () => openQrGeneratorModal();
       const copyOri = root.querySelector('#sy-copy-origin');
       if (copyOri) copyOri.onclick = async () => {
         try { await navigator.clipboard.writeText(window.location.origin); showToast('원본 주소를 복사했습니다.', 'success'); }
