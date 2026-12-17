@@ -492,6 +492,10 @@
         calendarEvents: S.calendarEvents,
         lastSyncAt: S.lastSyncAt,
         attQueue: S.attQueue,
+        todoQueue: S.todoQueue,
+        cnQueue: S.cnQueue,
+        calQueue: S.calQueue,
+        smsSyncPending: Boolean(S.smsSyncPending),
         syncStateByKey: S.syncStateByKey,
       }));
     } catch {}
@@ -609,10 +613,17 @@
     lessons: Array.isArray(savedCache.lessons) ? savedCache.lessons : [],
     calendarEvents: Array.isArray(savedCache.calendarEvents) ? savedCache.calendarEvents : [],
     attQueue: Array.isArray(savedCache.attQueue) ? savedCache.attQueue : [],
+    todoQueue: Array.isArray(savedCache.todoQueue) ? savedCache.todoQueue : [],
+    cnQueue: Array.isArray(savedCache.cnQueue) ? savedCache.cnQueue : [],
+    calQueue: Array.isArray(savedCache.calQueue) ? savedCache.calQueue : [],
+    smsSyncPending: Boolean(savedCache.smsSyncPending),
     syncStateByKey: savedCache.syncStateByKey && typeof savedCache.syncStateByKey === 'object' ? savedCache.syncStateByKey : {},
     attSyncStatus: Array.isArray(savedCache.attQueue) && savedCache.attQueue.length > 0 ? 'pending' : 'idle', // idle | pending | syncing | synced | error
     attSyncError: '',
     attSyncLastAt: '',
+    bgSyncStatus: ((savedCache.todoQueue?.length || 0) + (savedCache.cnQueue?.length || 0) + (savedCache.calQueue?.length || 0) + (savedCache.smsSyncPending ? 1 : 0)) > 0 ? 'pending' : 'idle',
+    bgSyncError: '',
+    bgSyncLabel: '',
     deferredInstallPrompt: null,
     isStandalone: isStandaloneDisplay,
     isIos: isIosBrowser,
@@ -1125,7 +1136,10 @@
       S.syncStateByKey = nextSyncStates;
 
       S.todos = parseTodoRows(tdRows);
+      for (const q of S.todoQueue) applyTodoOpToList(S.todos, q);
       S.counseling = parseCounselingRows(cnRows);
+      for (const q of S.cnQueue) applyCounselingOpToList(S.counseling, q);
+      S.counseling.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
       const parsedTt = parseTimetableRows(ttRows);
       S.timetableBySem = parsedTt.bySem;
       S.ttSemester = parsedTt.activeSem || S.ttSemester || '1';
@@ -1153,13 +1167,22 @@
       } catch {
         S.calendarEvents = [];
       }
+      for (const q of S.calQueue) {
+        if (q.op === 'add' && !S.calendarEvents.some((e) => e.id === q.tempId)) {
+          S.calendarEvents.unshift({ id: q.tempId, title: q.title, date: q.date, time: '종일' });
+        } else if (q.op === 'delete') {
+          S.calendarEvents = S.calendarEvents.filter((e) => e.id !== q.id);
+        }
+      }
 
       S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
       if (S.attQueue.length === 0) S.attSyncStatus = 'synced';
+      if (getPendingNonAttCount() === 0) S.bgSyncStatus = 'synced';
       S.attSyncLastAt = S.lastSyncAt;
       saveDataCache();
       if (!silent) showToast(`구글 시트 동기화 완료 (학생 ${S.students.length}명)`, 'success');
       if (S.attQueue.length > 0) scheduleAttendanceFlush(300);
+      if (getPendingNonAttCount() > 0) scheduleBgFlush(350);
     } catch (err) {
       if (!silent) showToast(err.message, 'error');
     } finally {
@@ -1397,44 +1420,295 @@
     }
   }
 
-  async function saveTodoMutation(mutator) {
-    if (S.demoMode) {
-      mutator(S.todos);
-      render();
-      return;
-    }
-    const sid = S.cfg.sheetId;
-    await ensureSheetTabs(sid, ['할일관리']);
-    // Sheet-first: start from live Google Sheet rows so direct Sheet / PC edits & deletions are never overwritten
-    const mergedList = parseTodoRows(await readSheetValues(sid, '할일관리!A1:G1500'));
-    mutator(mergedList);
-    await writeSheetValues(sid, '할일관리', buildTodoRows(mergedList));
-    S.todos = mergedList;
-    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
-    saveDataCache();
-    render();
+  let bgFlushTimer = null;
+  let bgFlushRunning = false;
+  let bgFlushRequestedAgain = false;
+
+  function getPendingNonAttCount() {
+    return S.todoQueue.length + S.cnQueue.length + S.calQueue.length + (S.smsSyncPending ? 1 : 0);
   }
 
-  async function saveCounselingMutation(mutator) {
+  function getTotalPendingCount() {
+    return S.attQueue.length + getPendingNonAttCount();
+  }
+
+  function scheduleBgFlush(delayMs = 450) {
+    clearTimeout(bgFlushTimer);
+    bgFlushTimer = setTimeout(() => {
+      flushBackgroundQueues({ interactive: false });
+    }, delayMs);
+  }
+
+  function applyTodoOpToList(list, q) {
+    const idx = list.findIndex((t) => t.id === q.id);
+    if (q.op === 'delete') {
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], status: 'deleted', updatedAt: q.updatedAt };
+      } else {
+        list.push({ id: q.id, title: '', dueDate: '', completed: false, studentName: '', updatedAt: q.updatedAt, status: 'deleted' });
+      }
+      return;
+    }
+    const nextItem = {
+      ...(idx >= 0 ? list[idx] : {}),
+      ...(q.item || {}),
+      id: q.id,
+      updatedAt: q.updatedAt,
+      status: 'active',
+    };
+    if (idx >= 0) list[idx] = nextItem;
+    else list.unshift(nextItem);
+  }
+
+  function enqueueTodoMutation(op, itemOrId) {
+    const nowTs = utcNowIso();
+    const id = typeof itemOrId === 'string' ? itemOrId : String(itemOrId?.id || `m_td_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`);
+    const curLocal = S.todos.find((t) => t.id === id) || {};
+    const entry = op === 'delete'
+      ? { id, op: 'delete', item: null, updatedAt: nowTs }
+      : { id, op: 'upsert', item: { ...curLocal, ...itemOrId, id, updatedAt: nowTs, status: 'active' }, updatedAt: nowTs };
+
+    applyTodoOpToList(S.todos, entry);
     if (S.demoMode) {
-      mutator(S.counseling);
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
       render();
       return;
     }
-    const sid = S.cfg.sheetId;
-    await ensureSheetTabs(sid, ['상담일지', '상담상세']);
-    // Sheet-first: start from live Google Sheet rows so direct Sheet / PC edits & deletions are never overwritten
-    const mergedList = parseCounselingRows(await readSheetValues(sid, '상담상세!A1:I2000'));
-    mutator(mergedList);
-    mergedList.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    await Promise.all([
-      writeSheetValues(sid, '상담상세', buildCounselingDetailRows(mergedList)),
-      writeSheetValues(sid, '상담일지', buildCounselingSummaryRows(S.students, mergedList)),
-    ]);
-    S.counseling = mergedList;
-    S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+    S.todoQueue = S.todoQueue.filter((q) => q.id !== id);
+    S.todoQueue.push(entry);
+    S.bgSyncStatus = 'pending';
+    S.bgSyncError = '';
     saveDataCache();
     render();
+    scheduleBgFlush(450);
+  }
+
+  function applyCounselingOpToList(list, q) {
+    const idx = list.findIndex((c) => c.id === q.id);
+    if (q.op === 'delete') {
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], status: 'deleted', updatedAt: q.updatedAt };
+      } else {
+        list.push({ id: q.id, date: '', studentId: '', name: '', category: '', content: '', followUp: '', updatedAt: q.updatedAt, status: 'deleted' });
+      }
+      return;
+    }
+    const nextItem = { ...(idx >= 0 ? list[idx] : {}), ...(q.item || {}), id: q.id, updatedAt: q.updatedAt, status: 'active' };
+    if (idx >= 0) list[idx] = nextItem;
+    else list.unshift(nextItem);
+  }
+
+  function enqueueCounselingMutation(op, itemOrId) {
+    const nowTs = utcNowIso();
+    const id = typeof itemOrId === 'string' ? itemOrId : String(itemOrId?.id || `cn_m_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`);
+    const curLocal = S.counseling.find((c) => c.id === id) || {};
+    const entry = op === 'delete'
+      ? { id, op: 'delete', item: null, updatedAt: nowTs }
+      : { id, op: 'upsert', item: { ...curLocal, ...itemOrId, id, updatedAt: nowTs, status: 'active' }, updatedAt: nowTs };
+
+    applyCounselingOpToList(S.counseling, entry);
+    S.counseling.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    if (S.demoMode) {
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      render();
+      return;
+    }
+    S.cnQueue = S.cnQueue.filter((q) => q.id !== id);
+    S.cnQueue.push(entry);
+    S.bgSyncStatus = 'pending';
+    S.bgSyncError = '';
+    saveDataCache();
+    render();
+    scheduleBgFlush(450);
+  }
+
+  function enqueueCalendarMutation(op, payload) {
+    const nowTs = utcNowIso();
+    if (op === 'add') {
+      const tempId = `tmp_cal_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+      const evObj = { id: tempId, title: payload.title, date: payload.date, time: '종일' };
+      S.calendarEvents.unshift(evObj);
+      if (S.demoMode) {
+        render();
+        return;
+      }
+      S.calQueue.push({ op: 'add', tempId, date: payload.date, title: payload.title, updatedAt: nowTs });
+    } else if (op === 'delete') {
+      const id = String(payload?.id || '');
+      S.calendarEvents = S.calendarEvents.filter((e) => e.id !== id);
+      if (S.demoMode) {
+        render();
+        return;
+      }
+      // If user deleted a still-queued optimistic add before it flushed, just cancel the queued add
+      const pendingAddIdx = S.calQueue.findIndex((q) => q.op === 'add' && q.tempId === id);
+      if (pendingAddIdx >= 0) {
+        S.calQueue.splice(pendingAddIdx, 1);
+      } else if (id) {
+        S.calQueue = S.calQueue.filter((q) => !(q.op === 'delete' && q.id === id));
+        S.calQueue.push({ op: 'delete', id, updatedAt: nowTs });
+      }
+    }
+    S.bgSyncStatus = getPendingNonAttCount() > 0 ? 'pending' : 'synced';
+    S.bgSyncError = '';
+    saveDataCache();
+    render();
+    if (getPendingNonAttCount() > 0) scheduleBgFlush(450);
+  }
+
+  function enqueueCustomSmsSync() {
+    saveDataCache();
+    if (S.demoMode) return;
+    S.smsSyncPending = true;
+    S.bgSyncStatus = 'pending';
+    S.bgSyncError = '';
+    saveDataCache();
+    scheduleBgFlush(450);
+  }
+
+  async function flushBackgroundQueues(opts = {}) {
+    const { interactive = false } = opts;
+    if (S.demoMode || getPendingNonAttCount() === 0) return;
+    if (bgFlushRunning) {
+      bgFlushRequestedAgain = true;
+      return;
+    }
+    if (!S.cfg.sheetId && (S.todoQueue.length > 0 || S.cnQueue.length > 0 || S.smsSyncPending)) {
+      S.bgSyncStatus = 'error';
+      S.bgSyncError = '연결된 구글 시트가 없습니다. [연동] 탭에서 시트를 선택해 주세요.';
+      render();
+      return;
+    }
+
+    bgFlushRunning = true;
+    const gOpts = { interactive };
+    const sid = S.cfg.sheetId;
+    const labelsDone = [];
+    S.bgSyncStatus = 'syncing';
+    S.bgSyncError = '';
+    const activeParts = [];
+    if (S.todoQueue.length) activeParts.push(`할일 ${S.todoQueue.length}`);
+    if (S.cnQueue.length) activeParts.push(`상담 ${S.cnQueue.length}`);
+    if (S.calQueue.length) activeParts.push(`일정 ${S.calQueue.length}`);
+    if (S.smsSyncPending) activeParts.push('문자문구');
+    S.bgSyncLabel = activeParts.join(' · ');
+    render();
+
+    try {
+      // 1. Flush Todo Queue (Sheet-first merge)
+      if (S.todoQueue.length > 0) {
+        const batch = S.todoQueue.map((q) => ({ ...q }));
+        const tsById = new Map(batch.map((q) => [q.id, q.updatedAt]));
+        await ensureSheetTabs(sid, ['할일관리'], gOpts);
+        const mergedList = parseTodoRows(await readSheetValues(sid, '할일관리!A1:G1500', gOpts));
+        for (const q of batch) {
+          const remoteItem = mergedList.find((t) => t.id === q.id);
+          if (!remoteItem || parseTsEpoch(q.updatedAt) >= parseTsEpoch(remoteItem.updatedAt)) {
+            applyTodoOpToList(mergedList, q);
+          }
+        }
+        await writeSheetValues(sid, '할일관리', buildTodoRows(mergedList), gOpts);
+        S.todoQueue = S.todoQueue.filter((q) => !tsById.has(q.id) || q.updatedAt !== tsById.get(q.id));
+        // Re-apply any newer mid-flight local edits on top of server list
+        for (const q of S.todoQueue) applyTodoOpToList(mergedList, q);
+        S.todos = mergedList;
+        labelsDone.push(`할일 ${batch.length}건`);
+      }
+
+      // 2. Flush Counseling Queue (Sheet-first merge)
+      if (S.cnQueue.length > 0) {
+        const batch = S.cnQueue.map((q) => ({ ...q }));
+        const tsById = new Map(batch.map((q) => [q.id, q.updatedAt]));
+        await ensureSheetTabs(sid, ['상담일지', '상담상세'], gOpts);
+        const mergedList = parseCounselingRows(await readSheetValues(sid, '상담상세!A1:I2000', gOpts));
+        for (const q of batch) {
+          const remoteItem = mergedList.find((c) => c.id === q.id);
+          if (!remoteItem || parseTsEpoch(q.updatedAt) >= parseTsEpoch(remoteItem.updatedAt)) {
+            applyCounselingOpToList(mergedList, q);
+          }
+        }
+        mergedList.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+        await Promise.all([
+          writeSheetValues(sid, '상담상세', buildCounselingDetailRows(mergedList), gOpts),
+          writeSheetValues(sid, '상담일지', buildCounselingSummaryRows(S.students, mergedList), gOpts),
+        ]);
+        S.cnQueue = S.cnQueue.filter((q) => !tsById.has(q.id) || q.updatedAt !== tsById.get(q.id));
+        for (const q of S.cnQueue) applyCounselingOpToList(mergedList, q);
+        S.counseling = mergedList;
+        labelsDone.push(`상담 ${batch.length}건`);
+      }
+
+      // 3. Flush Google Calendar Queue
+      if (S.calQueue.length > 0) {
+        const batch = S.calQueue.map((q) => ({ ...q }));
+        let calOk = 0;
+        for (const q of batch) {
+          if (q.op === 'add') {
+            const endDate = shiftDate(q.date, 1);
+            const created = await gFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+              method: 'POST',
+              body: JSON.stringify({ summary: q.title, start: { date: q.date }, end: { date: endDate } }),
+              ...gOpts,
+            });
+            if (created?.id) {
+              const target = S.calendarEvents.find((e) => e.id === q.tempId);
+              if (target) target.id = created.id;
+            }
+            calOk += 1;
+          } else if (q.op === 'delete' && q.id) {
+            try {
+              await gFetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(q.id)}`, {
+                method: 'DELETE',
+                ...gOpts,
+              });
+            } catch (delErr) {
+              if (!String(delErr?.message || '').includes('404') && !String(delErr?.message || '').includes('410')) throw delErr;
+            }
+            calOk += 1;
+          }
+          S.calQueue = S.calQueue.filter((x) => x.updatedAt !== q.updatedAt || x.op !== q.op || x.id !== q.id || x.tempId !== q.tempId);
+        }
+        if (calOk > 0) labelsDone.push(`일정 ${calOk}건`);
+      }
+
+      // 4. Flush Custom SMS Templates
+      if (S.smsSyncPending) {
+        S.smsSyncPending = false;
+        const res = await syncCustomSmsToSheet(gOpts);
+        if (!res.synced) {
+          S.smsSyncPending = true;
+          throw new Error(res.error || '맞춤 문구 동기화 실패');
+        }
+        labelsDone.push('맞춤 문구');
+      }
+
+      S.lastSyncAt = new Date().toLocaleTimeString('ko-KR');
+      S.bgSyncStatus = getPendingNonAttCount() > 0 ? 'pending' : 'synced';
+      S.bgSyncError = '';
+      S.bgSyncLabel = '';
+      saveDataCache();
+      render();
+      if (labelsDone.length > 0) {
+        showToast(`✓ ${labelsDone.join(' · ')} 구글 반영 완료`, 'success');
+      }
+    } catch (err) {
+      S.bgSyncStatus = 'error';
+      S.bgSyncError = err?.message || '구글 동기화 실패';
+      saveDataCache();
+      render();
+      showToast(`백그라운드 반영 보류 (${getPendingNonAttCount()}건): ${S.bgSyncError}`, 'error');
+    } finally {
+      bgFlushRunning = false;
+      if (bgFlushRequestedAgain || (getPendingNonAttCount() > 0 && S.bgSyncStatus !== 'error')) {
+        bgFlushRequestedAgain = false;
+        scheduleBgFlush(250);
+      }
+    }
+  }
+
+  async function flushAllPendingQueues(opts = {}) {
+    if (S.attQueue.length > 0) await flushAttendanceQueue(opts);
+    if (getPendingNonAttCount() > 0) await flushBackgroundQueues(opts);
   }
 
   // ==================== Fictional Sample Demo Mode (Zero Real Data) ====================
@@ -2350,10 +2624,9 @@
           selectedId = '';
         }
         bodyText = computeBody();
-        drawSmsModal();
-        const res = await syncCustomSmsToSheet({ interactive: false });
         syncingSms = false;
-        showToast(res.synced ? '문구를 삭제하고 구글 시트에 반영했습니다.' : '문구를 삭제했습니다. (다음 동기화 시 반영)', 'info');
+        enqueueCustomSmsSync();
+        showToast('문구를 삭제했습니다. 백그라운드에서 시트에 반영됩니다.', 'info');
         drawSmsModal();
       };
 
@@ -2405,10 +2678,9 @@
         selectedId = itemId;
         bodyText = renderSmsTemplate(body, ctx);
         editorMode = null;
-        drawSmsModal();
-        const res = await syncCustomSmsToSheet({ interactive: false });
         syncingSms = false;
-        showToast(res.synced ? `"${title}" 문구를 저장하고 구글 시트에 동기화했습니다.` : `"${title}" 문구를 저장했습니다.`, 'success');
+        enqueueCustomSmsSync();
+        showToast(`"${title}" 문구 저장됨 (백그라운드 시트 반영 중)`, 'success');
         drawSmsModal();
       };
 
@@ -2587,24 +2859,32 @@
 
   function renderSyncStatusBanner() {
     if (S.demoMode) return '';
-    if (S.attSyncStatus === 'syncing') {
+    const totalPending = getTotalPendingCount();
+    const isSyncingAny = S.attSyncStatus === 'syncing' || S.bgSyncStatus === 'syncing';
+    const hasErrorAny = (S.attSyncStatus === 'error' && S.attQueue.length > 0) || (S.bgSyncStatus === 'error' && getPendingNonAttCount() > 0);
+    if (isSyncingAny) {
+      const parts = [];
+      if (S.attQueue.length) parts.push(`출결 ${S.attQueue.length}건`);
+      if (S.bgSyncLabel) parts.push(S.bgSyncLabel);
+      else if (getPendingNonAttCount() > 0) parts.push(`작업 ${getPendingNonAttCount()}건`);
       return `
         <div class="m-sync-banner is-syncing">
-          <span>🔄 출결 ${S.attQueue.length}건을 구글 시트에 반영하는 중... (계속 입력 가능)</span>
+          <span>🔄 ${esc(parts.join(' · ') || `${totalPending}건`)} 백그라운드 반영 중... (계속 작업 가능)</span>
         </div>`;
     }
-    if (S.attSyncStatus === 'pending' && S.attQueue.length > 0) {
-      return `
-        <div class="m-sync-banner is-pending">
-          <span>⏳ 구글 시트 반영 대기 ${S.attQueue.length}건 · 곧 자동 반영됩니다</span>
-          <button class="m-btn m-btn-sm m-btn-soft-amber" id="sync-flush-now">지금 반영</button>
-        </div>`;
-    }
-    if (S.attSyncStatus === 'error' && S.attQueue.length > 0) {
+    if (hasErrorAny) {
+      const errTxt = S.attSyncError || S.bgSyncError || '네트워크/로그인 확인';
       return `
         <div class="m-sync-banner is-error">
-          <span style="min-width:0;flex:1;">⚠ 구글 시트 미반영 ${S.attQueue.length}건 (${esc(S.attSyncError || '네트워크/로그인 확인')})</span>
+          <span style="min-width:0;flex:1;">⚠ 구글 미반영 ${totalPending}건 (${esc(errTxt)})</span>
           <button class="m-btn m-btn-sm m-btn-rose" id="sync-flush-now">다시 시도</button>
+        </div>`;
+    }
+    if (totalPending > 0) {
+      return `
+        <div class="m-sync-banner is-pending">
+          <span>⏳ 구글 반영 대기 ${totalPending}건 · 백그라운드 자동 반영 예정</span>
+          <button class="m-btn m-btn-sm m-btn-soft-amber" id="sync-flush-now">지금 반영</button>
         </div>`;
     }
     if (S.sessionExpired && S.user) {
@@ -3726,7 +4006,7 @@
     const pwaTopBtn = root.querySelector('#pwa-install-btn');
     if (pwaTopBtn) pwaTopBtn.onclick = triggerPwaInstall;
     const syncFlushBtn = root.querySelector('#sync-flush-now');
-    if (syncFlushBtn) syncFlushBtn.onclick = () => flushAttendanceQueue({ interactive: true });
+    if (syncFlushBtn) syncFlushBtn.onclick = () => flushAllPendingQueues({ interactive: true });
     const reconnBtn = root.querySelector('#banner-reconnect-btn');
     if (reconnBtn) reconnBtn.onclick = handleGoogleLogin;
 
@@ -3740,7 +4020,7 @@
         }
         await handleGoogleLogin();
       } else {
-        if (S.attQueue.length > 0) await flushAttendanceQueue({ interactive: true });
+        await flushAllPendingQueues({ interactive: true });
         await syncAllFromGoogle(false, true);
       }
     };
@@ -3767,7 +4047,7 @@
       await fetchDriveSpreadsheets();
       if (S.cfg.sheetId) {
         if (S.activeTab === 'sync') S.activeTab = 'home';
-        if (S.attQueue.length > 0) await flushAttendanceQueue({ interactive: false });
+        await flushAllPendingQueues({ interactive: false });
         await syncAllFromGoogle(false, true);
         fetchTodayMeals();
       } else {
@@ -3842,15 +4122,12 @@
         };
       });
       root.querySelectorAll('[data-mh-td]').forEach((chk) => {
-        chk.onchange = async () => {
+        chk.onchange = () => {
           const tid = chk.dataset.mhTd;
-          try {
-            await saveTodoMutation((list) => {
-              const target = list.find((t) => t.id === tid);
-              if (target) { target.completed = chk.checked; target.updatedAt = utcNowIso(); }
-            });
-            showToast('할일을 완료 처리하고 시트에 반영했습니다.', 'success');
-          } catch (err) { showToast(err.message, 'error'); render(); }
+          const target = S.todos.find((t) => t.id === tid);
+          if (!target) return;
+          enqueueTodoMutation('upsert', { ...target, completed: chk.checked });
+          showToast(chk.checked ? '✓ 할일 완료 (백그라운드 시트 반영 중)' : '할일 복원 (백그라운드 반영 중)', 'info');
         };
       });
     } else if (S.activeTab === 'attendance') {
@@ -3955,28 +4232,21 @@
       });
     } else if (S.activeTab === 'todos') {
       root.querySelectorAll('[data-tf]').forEach((b) => { b.onclick = () => { S.todoFilter = b.dataset.tf; render(); }; });
-      root.querySelector('#td-add').onclick = async () => {
+      root.querySelector('#td-add').onclick = () => {
         const title = root.querySelector('#td-title').value.trim();
         const dueDate = root.querySelector('#td-due').value;
         const studentName = root.querySelector('#td-st').value.trim();
         if (!title) { showToast('할일 제목을 입력하세요.', 'error'); return; }
-        try {
-          await saveTodoMutation((list) => {
-            list.unshift({ id: `m_td_${Date.now()}`, title, dueDate, completed: false, studentName, updatedAt: utcNowIso(), status: 'active' });
-          });
-          showToast('할일을 추가하고 시트에 동기화했습니다.', 'success');
-        } catch (err) { showToast(err.message, 'error'); }
+        enqueueTodoMutation('upsert', { id: `m_td_${Date.now()}`, title, dueDate, completed: false, studentName });
+        showToast('✓ 할일 추가됨 (백그라운드 시트 반영 중)', 'info');
       };
       root.querySelectorAll('[data-td-tog]').forEach((chk) => {
-        chk.onchange = async () => {
+        chk.onchange = () => {
           const tid = chk.dataset.tdTog;
-          try {
-            await saveTodoMutation((list) => {
-              const target = list.find((t) => t.id === tid);
-              if (target) { target.completed = chk.checked; target.updatedAt = utcNowIso(); }
-            });
-            showToast('할일 상태를 시트에 반영했습니다.', 'success');
-          } catch (err) { showToast(err.message, 'error'); render(); }
+          const target = S.todos.find((t) => t.id === tid);
+          if (!target) return;
+          enqueueTodoMutation('upsert', { ...target, completed: chk.checked });
+          showToast(chk.checked ? '✓ 완료 처리됨 (시트 반영 중)' : '진행중으로 변경됨 (시트 반영 중)', 'info');
         };
       });
       root.querySelectorAll('[data-td-edit]').forEach((b) => {
@@ -3985,37 +4255,27 @@
       const tdEdCancel = root.querySelector('#td-ed-cancel');
       if (tdEdCancel) tdEdCancel.onclick = () => { S.todoEditId = ''; render(); };
       const tdEdSave = root.querySelector('#td-ed-save');
-      if (tdEdSave) tdEdSave.onclick = async () => {
+      if (tdEdSave) tdEdSave.onclick = () => {
         const title = (root.querySelector('#td-ed-title')?.value || '').trim();
         if (!title) { showToast('할일 제목을 입력하세요.', 'error'); return; }
         const dueDate = root.querySelector('#td-ed-due')?.value || '';
         const studentName = (root.querySelector('#td-ed-st')?.value || '').trim();
         const tid = S.todoEditId;
+        const target = S.todos.find((t) => t.id === tid);
         S.todoEditId = '';
-        try {
-          await saveTodoMutation((list) => {
-            const target = list.find((t) => t.id === tid);
-            if (target) {
-              target.title = title;
-              target.dueDate = dueDate;
-              target.studentName = studentName;
-              target.updatedAt = utcNowIso();
-            }
-          });
-          showToast('할일을 수정하고 시트에 동기화했습니다.', 'success');
-        } catch (err) { showToast(err.message, 'error'); render(); }
+        if (target) {
+          enqueueTodoMutation('upsert', { ...target, title, dueDate, studentName });
+          showToast('✓ 할일 수정됨 (백그라운드 시트 반영 중)', 'info');
+        } else {
+          render();
+        }
       };
       root.querySelectorAll('[data-td-del]').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => {
           const tid = b.dataset.tdDel;
           if (S.todoEditId === tid) S.todoEditId = '';
-          try {
-            await saveTodoMutation((list) => {
-              const target = list.find((t) => t.id === tid);
-              if (target) { target.status = 'deleted'; target.updatedAt = utcNowIso(); }
-            });
-            showToast('할일을 삭제했습니다.', 'info');
-          } catch (err) { showToast(err.message, 'error'); }
+          enqueueTodoMutation('delete', tid);
+          showToast('할일을 삭제했습니다. (백그라운드 시트 반영 중)', 'info');
         };
       });
     } else if (S.activeTab === 'counseling') {
@@ -4072,7 +4332,7 @@
       if (cnTa) cnTa.oninput = (e) => { S.cnDraft = e.target.value; };
       const addBtn = root.querySelector('#cn-add');
       if (addBtn) {
-        addBtn.onclick = async () => {
+        addBtn.onclick = () => {
           if (S.voiceListening) stopCounselingVoice(true);
           const st = S.students.find((s) => studentKeyOf(s) === S.cnStudentKey);
           const taNow = root.querySelector('#cn-text');
@@ -4086,26 +4346,17 @@
             category: root.querySelector('#cn-cat').value,
             content,
             followUp: root.querySelector('#cn-follow').value.trim(),
-            updatedAt: utcNowIso(),
-            status: 'active',
           };
-          try {
-            S.cnDraft = '';
-            await saveCounselingMutation((list) => list.unshift(entry));
-            showToast('상담 기록을 시트에 저장했습니다.', 'success');
-          } catch (err) { showToast(err.message, 'error'); }
+          S.cnDraft = '';
+          enqueueCounselingMutation('upsert', entry);
+          showToast(`✓ ${st.name} 상담 기록됨 (백그라운드 시트 반영 중)`, 'info');
         };
       }
       root.querySelectorAll('[data-cn-del]').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => {
           const rid = b.dataset.cnDel;
-          try {
-            await saveCounselingMutation((list) => {
-              const target = list.find((c) => c.id === rid);
-              if (target) { target.status = 'deleted'; target.updatedAt = utcNowIso(); }
-            });
-            showToast('상담 기록을 삭제했습니다.', 'info');
-          } catch (err) { showToast(err.message, 'error'); }
+          enqueueCounselingMutation('delete', rid);
+          showToast('상담 기록을 삭제했습니다. (백그라운드 시트 반영 중)', 'info');
         };
       });
     } else if (S.activeTab === 'schedule') {
@@ -4136,40 +4387,19 @@
           render();
         };
       });
-      root.querySelector('#cal-ev-add').onclick = async () => {
+      root.querySelector('#cal-ev-add').onclick = () => {
         const date = root.querySelector('#cal-ev-date').value;
         const title = root.querySelector('#cal-ev-title').value.trim();
         if (!date || !title) { showToast('날짜와 일정 제목을 입력하세요.', 'error'); return; }
-        if (S.demoMode) {
-          S.calendarEvents.unshift({ id: `demo_${Date.now()}`, title, date, time: '종일' });
-          render();
-          showToast('체험 일정이 추가되었습니다.', 'success');
-          return;
-        }
-        try {
-          const endDate = shiftDate(date, 1);
-          await gFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
-            method: 'POST',
-            body: JSON.stringify({ summary: title, start: { date }, end: { date: endDate } }),
-          });
-          showToast('구글 캘린더에 일정을 등록했습니다.', 'success');
-          await syncAllFromGoogle(true);
-        } catch (err) { showToast(err.message, 'error'); }
+        enqueueCalendarMutation('add', { date, title });
+        showToast('✓ 일정 추가됨 (백그라운드 캘린더 반영 중)', 'info');
       };
       root.querySelectorAll('[data-cal-del]').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => {
           const id = b.dataset.calDel;
           if (!confirm('이 구글 캘린더 일정을 삭제할까요?')) return;
-          if (S.demoMode) {
-            S.calendarEvents = S.calendarEvents.filter((e) => e.id !== id);
-            render();
-            return;
-          }
-          try {
-            await gFetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
-            showToast('캘린더 일정을 삭제했습니다.', 'info');
-            await syncAllFromGoogle(true);
-          } catch (err) { showToast(err.message, 'error'); }
+          enqueueCalendarMutation('delete', { id });
+          showToast('일정을 삭제했습니다. (백그라운드 캘린더 반영 중)', 'info');
         };
       });
     } else if (S.activeTab === 'sync') {
@@ -4195,8 +4425,13 @@
         S.counseling = [];
         S.customSmsList = [];
         S.attQueue = [];
+        S.todoQueue = [];
+        S.cnQueue = [];
+        S.calQueue = [];
+        S.smsSyncPending = false;
         S.syncStateByKey = {};
         S.attSyncStatus = 'idle';
+        S.bgSyncStatus = 'idle';
         S.cfg.loginHint = '';
         saveCfg(S.cfg);
         clearSessionStorage();
@@ -4308,9 +4543,9 @@
           S.customSmsList = S.customSmsList.map((item) =>
             item.id === cid ? { ...item, status: 'deleted', updatedAt: ts } : item
           );
+          enqueueCustomSmsSync();
           render();
-          const res = await syncCustomSmsToSheet({ interactive: false });
-          showToast(res.synced ? '맞춤 문구를 삭제하고 구글 시트에 동기화했습니다.' : '맞춤 문구를 삭제했습니다.', 'info');
+          showToast('맞춤 문구를 삭제했습니다. (백그라운드 시트 반영 중)', 'info');
         };
       });
       root.querySelectorAll('[data-pick-school]').forEach((b) => {
@@ -4879,8 +5114,9 @@
     render();
   });
   window.addEventListener('online', () => {
-    if (S.attQueue.length > 0 && S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
-      scheduleAttendanceFlush(400);
+    if (S.accessToken && Date.now() < S.tokenExpiresAt - 30000) {
+      if (S.attQueue.length > 0) scheduleAttendanceFlush(400);
+      if (getPendingNonAttCount() > 0) scheduleBgFlush(500);
     }
   });
   let lastMobileAutoPullAt = 0;
@@ -4890,7 +5126,7 @@
     if (modalRoot.innerHTML.trim()) return;
     if (Date.now() - lastMobileAutoPullAt < 10000) return;
     lastMobileAutoPullAt = Date.now();
-    if (S.attQueue.length > 0) flushAttendanceQueue({ interactive: false });
+    if (getTotalPendingCount() > 0) flushAllPendingQueues({ interactive: false });
     else syncAllFromGoogle(true, false);
   });
   if ('serviceWorker' in navigator) {
@@ -4933,8 +5169,8 @@
 
     // Auto-resume active session on refresh with zero login prompt
     if (S.user && S.accessToken && Date.now() < S.tokenExpiresAt - 60000 && S.cfg.sheetId) {
-      if (S.attQueue.length > 0) {
-        await flushAttendanceQueue({ interactive: false });
+      if (getTotalPendingCount() > 0) {
+        await flushAllPendingQueues({ interactive: false });
       }
       await syncAllFromGoogle(true, false);
     }
