@@ -1,5 +1,5 @@
 /* Smart Teacher Studio Mobile — PWA Service Worker (Network-First App Shell) */
-const CACHE_NAME = 'sts-mobile-pwa-v20261217m4';
+const CACHE_NAME = 'sts-mobile-pwa-v20261218m1';
 const APP_SHELL = [
   './',
   './index.html',
@@ -61,5 +61,23 @@ self.addEventListener('fetch', (event) => {
           headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         });
       })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetTab = (event.notification.data && event.notification.data.tab) || 'todos';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          try { client.postMessage({ type: 'OPEN_TAB', tab: targetTab }); } catch {}
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(`./?tab=${encodeURIComponent(targetTab)}`);
+      }
+    })
   );
 });

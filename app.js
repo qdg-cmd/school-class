@@ -415,9 +415,19 @@
         customPeriodTimes: raw.customPeriodTimes && typeof raw.customPeriodTimes === 'object' ? raw.customPeriodTimes : null,
         customSmsTemplates: raw.customSmsTemplates && typeof raw.customSmsTemplates === 'object' ? raw.customSmsTemplates : null,
         geminiApiKey: String(raw.geminiApiKey || '').trim(),
+        todoNotifEnabled: Boolean(raw.todoNotifEnabled),
+        todoNotifTime: String(raw.todoNotifTime || '08:30').trim() || '08:30',
+        todoNotifTime2: String(raw.todoNotifTime2 || '').trim(),
+        todoNotifScope: raw.todoNotifScope === 'due_today' ? 'due_today' : 'all',
+        todoCalAlarmAuto: Boolean(raw.todoCalAlarmAuto),
+        lastNotifSlotKey: String(raw.lastNotifSlotKey || ''),
       };
     } catch {
-      return { clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '', customPeriodTimes: null, customSmsTemplates: null, geminiApiKey: '' };
+      return {
+        clientId: '', sheetId: '', sheetTitle: '', atptCode: '', schoolCode: '', schoolName: '', loginHint: '',
+        customPeriodTimes: null, customSmsTemplates: null, geminiApiKey: '',
+        todoNotifEnabled: false, todoNotifTime: '08:30', todoNotifTime2: '', todoNotifScope: 'all', todoCalAlarmAuto: false, lastNotifSlotKey: '',
+      };
     }
   }
 
@@ -1655,6 +1665,26 @@
               if (target) target.id = created.id;
             }
             calOk += 1;
+          } else if (q.op === 'add_alarm') {
+            const hm = String(q.time || S.cfg.todoNotifTime || '08:30').trim();
+            const [hh, mm] = hm.split(':').map((x) => Number(x) || 0);
+            const startMin = hh * 60 + mm;
+            const endMin = Math.min(23 * 60 + 55, startMin + 15);
+            const endHm = `${pad2(Math.floor(endMin / 60))}:${pad2(endMin % 60)}`;
+            const startIso = `${q.date}T${pad2(hh)}:${pad2(mm)}:00+09:00`;
+            const endIso = `${q.date}T${endHm}:00+09:00`;
+            await gFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+              method: 'POST',
+              body: JSON.stringify({
+                summary: `[할일 알림] ${q.title}`,
+                description: q.studentName ? `연계 학생: ${q.studentName} · 스마트 교무실 미완료 할일 알림` : '스마트 교무실 미완료 학교 할일 알림',
+                start: { dateTime: startIso, timeZone: 'Asia/Seoul' },
+                end: { dateTime: endIso, timeZone: 'Asia/Seoul' },
+                reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 0 }] },
+              }),
+              ...gOpts,
+            });
+            calOk += 1;
           } else if (q.op === 'delete' && q.id) {
             try {
               await gFetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(q.id)}`, {
@@ -1709,6 +1739,138 @@
   async function flushAllPendingQueues(opts = {}) {
     if (S.attQueue.length > 0) await flushAttendanceQueue(opts);
     if (getPendingNonAttCount() > 0) await flushBackgroundQueues(opts);
+  }
+
+  // ==================== Native Phone Notifications & Calendar Push Alarms for Todos ====================
+
+  function getNotificationPermissionState() {
+    if (typeof Notification === 'undefined') return 'unsupported';
+    return Notification.permission || 'default';
+  }
+
+  function getIncompleteTodosForNotif(scope = S.cfg.todoNotifScope || 'all') {
+    const td = todayStr();
+    const pending = sortTodosChrono(S.todos.filter((t) => t.status !== 'deleted' && !t.completed));
+    if (scope === 'due_today') {
+      return pending.filter((t) => !t.dueDate || t.dueDate <= td);
+    }
+    return pending;
+  }
+
+  async function requestNativeNotificationPermission() {
+    if (typeof Notification === 'undefined') {
+      showToast(
+        S.isIos && !S.isStandalone
+          ? '아이폰에서는 Safari 공유(↑) → [홈 화면에 추가]로 앱 설치 후 알림을 켤 수 있습니다.'
+          : '현재 브라우저에서는 기기 알림을 지원하지 않습니다. 아래 [구글 캘린더 알림]을 활용해 주세요.',
+        'error'
+      );
+      return false;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        S.cfg.todoNotifEnabled = true;
+        saveCfg(S.cfg);
+        showToast('✓ 휴대폰 알림 권한이 허용되었습니다!', 'success');
+        render();
+        return true;
+      }
+      showToast('알림 권한이 거부되었습니다. 휴대폰 앱/브라우저 알림 설정에서 허용해 주세요.', 'error');
+      render();
+      return false;
+    } catch (err) {
+      showToast(err?.message || '알림 권한 요청에 실패했습니다.', 'error');
+      return false;
+    }
+  }
+
+  async function sendTodoNativeNotification(opts = {}) {
+    const { isTest = false, slotKey = '' } = opts;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+      if (isTest) showToast('먼저 [휴대폰 알림 허용하기]를 눌러 권한을 허용해 주세요.', 'error');
+      return false;
+    }
+    const items = getIncompleteTodosForNotif();
+    if (!isTest && items.length === 0) return false;
+
+    const title = items.length > 0
+      ? `📝 미완료 학교 할일 ${items.length}건`
+      : '📝 스마트 교무실 테스트 알림';
+    const body = items.length > 0
+      ? items.slice(0, 3).map((t, idx) => `${idx + 1}. ${t.title}${t.dueDate ? ` (${t.dueDate.slice(5)})` : ''}`).join('\n')
+        + (items.length > 3 ? `\n외 ${items.length - 3}건 더 있음` : '')
+      : '현재 미완료 학교 할일이 없습니다! 알림이 정상 작동하고 있습니다.';
+
+    const notifOpts = {
+      body,
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: isTest ? `sts-todo-test-${Date.now()}` : 'sts-todo-reminder',
+      renotify: true,
+      vibrate: [180, 80, 180],
+      data: { tab: 'todos' },
+    };
+
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(title, notifOpts);
+          if (slotKey) { S.cfg.lastNotifSlotKey = slotKey; saveCfg(S.cfg); }
+          if (isTest) showToast('휴대폰 상단 알림창을 확인해 주세요!', 'success');
+          return true;
+        }
+      }
+      const n = new Notification(title, notifOpts);
+      n.onclick = () => { window.focus(); navigateTab('todos'); n.close(); };
+      if (slotKey) { S.cfg.lastNotifSlotKey = slotKey; saveCfg(S.cfg); }
+      if (isTest) showToast('휴대폰 알림을 전송했습니다!', 'success');
+      return true;
+    } catch (err) {
+      if (isTest) showToast(`알림 전송 실패: ${err?.message || '기기 설정 확인'}`, 'error');
+      return false;
+    }
+  }
+
+  function checkScheduledTodoNotifications() {
+    if (!S.cfg.todoNotifEnabled) return;
+    if (getNotificationPermissionState() !== 'granted') return;
+    const now = new Date();
+    const td = todayStr();
+    const nowHm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    const slots = [S.cfg.todoNotifTime, S.cfg.todoNotifTime2].filter((t) => /^\d{2}:\d{2}$/.test(String(t || '')));
+    // Check from latest elapsed slot so we send at most one alert per configured time slot
+    const elapsed = slots.filter((t) => nowHm >= t).sort();
+    if (elapsed.length === 0) return;
+    const latestSlot = elapsed[elapsed.length - 1];
+    const slotKey = `${td}|${latestSlot}`;
+    if (S.cfg.lastNotifSlotKey === slotKey) return;
+    sendTodoNativeNotification({ isTest: false, slotKey });
+  }
+
+  function enqueueCalendarAlarmForTodo(todo) {
+    if (!todo || !todo.title) return;
+    const targetDate = String(todo.dueDate || '').trim() || todayStr();
+    const alarmTime = S.cfg.todoNotifTime || '08:30';
+    if (S.demoMode) {
+      showToast(`[체험] ${targetDate} ${alarmTime} 구글 캘린더 푸시 알림 등록됨`, 'success');
+      return;
+    }
+    S.calQueue.push({
+      op: 'add_alarm',
+      date: targetDate,
+      time: alarmTime,
+      title: todo.title,
+      studentName: todo.studentName || '',
+      updatedAt: utcNowIso(),
+    });
+    S.bgSyncStatus = 'pending';
+    S.bgSyncError = '';
+    saveDataCache();
+    render();
+    scheduleBgFlush(400);
+    showToast(`🔔 ${targetDate} ${alarmTime} 구글 캘린더 알림 등록 중...`, 'info');
   }
 
   // ==================== Fictional Sample Demo Mode (Zero Real Data) ====================
@@ -3410,10 +3572,16 @@
     const pending = sortTodosChrono(active.filter((t) => !t.completed));
     const done = sortTodosChrono(active.filter((t) => t.completed));
     const shown = S.todoFilter === 'pending' ? pending : S.todoFilter === 'done' ? done : sortTodosChrono(active);
+    const notifOn = Boolean(S.cfg.todoNotifEnabled && getNotificationPermissionState() === 'granted');
 
     return `
       <div class="m-card">
-        <strong style="font-size:14.5px;">📝 새 할일 추가 (구글 시트 즉시 반영)</strong>
+        <div class="m-row">
+          <strong style="font-size:14.5px;">📝 새 할일 추가</strong>
+          <button type="button" class="m-btn m-btn-sm ${notifOn || S.cfg.todoCalAlarmAuto ? 'm-btn-soft-emerald' : 'm-btn-soft-amber'}" id="td-open-notif">
+            ${notifOn || S.cfg.todoCalAlarmAuto ? `🔔 알림 ON (${esc(S.cfg.todoNotifTime || '08:30')})` : '🔕 휴대폰 알림 설정'}
+          </button>
+        </div>
         <input id="td-title" class="m-input" placeholder="예: 체험학습 신청서 결재, 학부모 상담 전화" />
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
           <input type="date" id="td-due" class="m-input" value="${esc(todayStr())}" />
@@ -3457,6 +3625,7 @@
                   </div>
                 </label>
                 <div style="display:flex;gap:4px;flex-shrink:0;">
+                  ${!td.completed ? `<button type="button" class="m-btn m-btn-sm m-btn-soft-amber" data-td-alarm="${esc(td.id)}" title="구글 캘린더 정시 푸시 알림 등록">🔔</button>` : ''}
                   <button type="button" class="m-btn m-btn-sm m-btn-soft-sky" data-td-edit="${esc(td.id)}">수정</button>
                   <button type="button" class="m-btn m-btn-sm m-btn-soft-rose" data-td-del="${esc(td.id)}">삭제</button>
                 </div>
@@ -3801,6 +3970,58 @@
           <button type="button" class="m-btn m-btn-sm m-btn-primary" id="sy-open-qr">QR 만들기</button>
         </div>
       </div>
+
+      ${(() => {
+        const perm = getNotificationPermissionState();
+        const permBadge = perm === 'granted'
+          ? '<span class="m-pill" style="background:#d1fae5;color:#065f46;">알림 허용됨</span>'
+          : perm === 'denied'
+          ? '<span class="m-pill" style="background:#ffe4e6;color:#be123c;">브라우저 차단됨</span>'
+          : '<span class="m-pill" style="background:#fef3c7;color:#92400e;">권한 미허용</span>';
+        return `
+          <div class="m-card" id="sy-notif-card" style="background:#fffbeb;border-color:#fde68a;">
+            <div class="m-row">
+              <strong style="font-size:14px;color:#92400e;">🔔 미완료 학교 할일 휴대폰 알림</strong>
+              ${permBadge}
+            </div>
+            <div style="font-size:11.5px;color:#78350f;line-height:1.5;">
+              • <strong>방식 1 (앱 자체 알림)</strong>: 지정 시각에 미완료 학교 할일을 휴대폰 상단 알림으로 띄우고, 터치 시 [할일] 탭으로 바로 이동합니다. ${S.isIos && !S.isStandalone ? '<br/>• <strong>아이폰 안내</strong>: Safari 공유(↑) → [홈 화면에 추가]로 설치해야 자체 알림이 동작합니다.' : ''}<br/>
+              • <strong>방식 2 (구글 캘린더 푸시·강력 추천)</strong>: 화면이 꺼져 있거나 앱을 완전히 종료해도 <strong>구글 캘린더 앱이 정시에 100% 소리·진동 알림</strong>을 울려줍니다.
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+              <div>
+                <label style="font-size:11px;font-weight:800;color:#78350f;display:block;margin-bottom:2px;">1차 알림 시각</label>
+                <input type="time" id="sy-notif-t1" class="m-input" style="padding:6px 8px;" value="${esc(S.cfg.todoNotifTime || '08:30')}" />
+              </div>
+              <div>
+                <label style="font-size:11px;font-weight:800;color:#78350f;display:block;margin-bottom:2px;">2차 알림 시각 (선택)</label>
+                <input type="time" id="sy-notif-t2" class="m-input" style="padding:6px 8px;" value="${esc(S.cfg.todoNotifTime2 || '')}" />
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;background:rgba(255,255,255,0.75);padding:9px 10px;border-radius:10px;border:1px solid #fde68a;">
+              <label style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:700;color:#0f172a;cursor:pointer;">
+                <input type="checkbox" id="sy-notif-en" ${S.cfg.todoNotifEnabled ? 'checked' : ''} style="width:16px;height:16px;" />
+                <span>스마트폰 앱 자체 알림 켜기 (미완료 할일 요약)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:700;color:#0f172a;cursor:pointer;">
+                <input type="checkbox" id="sy-notif-cal-auto" ${S.cfg.todoCalAlarmAuto ? 'checked' : ''} style="width:16px;height:16px;" />
+                <span>📅 새 할일 추가 시 구글 캘린더 정시 알림 자동 등록 (화면 꺼짐 완벽 지원)</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:#475569;margin-top:2px;">
+                <span>알림 대상:</span>
+                <select id="sy-notif-scope" class="m-select" style="padding:4px 8px;font-size:12px;flex:1;">
+                  <option value="all" ${S.cfg.todoNotifScope !== 'due_today' ? 'selected' : ''}>전체 미완료 할일</option>
+                  <option value="due_today" ${S.cfg.todoNotifScope === 'due_today' ? 'selected' : ''}>오늘 마감 · 기한 지난 할일만</option>
+                </select>
+              </div>
+            </div>
+            <div class="m-wrap" style="gap:6px;">
+              ${perm !== 'granted' ? '<button type="button" class="m-btn m-btn-sm m-btn-primary" id="sy-notif-perm">🔔 알림 권한 허용하기</button>' : ''}
+              <button type="button" class="m-btn m-btn-sm m-btn-emerald" id="sy-notif-save">알림 설정 저장</button>
+              <button type="button" class="m-btn m-btn-sm m-btn-soft-amber" id="sy-notif-test">🔔 테스트 알림</button>
+            </div>
+          </div>`;
+      })()}
 
       <div class="m-card">
         <div class="m-row">
@@ -4232,14 +4453,31 @@
       });
     } else if (S.activeTab === 'todos') {
       root.querySelectorAll('[data-tf]').forEach((b) => { b.onclick = () => { S.todoFilter = b.dataset.tf; render(); }; });
+      const openNotifBtn = root.querySelector('#td-open-notif');
+      if (openNotifBtn) openNotifBtn.onclick = () => {
+        navigateTab('sync');
+        setTimeout(() => { root.querySelector('#sy-notif-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 80);
+      };
       root.querySelector('#td-add').onclick = () => {
         const title = root.querySelector('#td-title').value.trim();
         const dueDate = root.querySelector('#td-due').value;
         const studentName = root.querySelector('#td-st').value.trim();
         if (!title) { showToast('할일 제목을 입력하세요.', 'error'); return; }
-        enqueueTodoMutation('upsert', { id: `m_td_${Date.now()}`, title, dueDate, completed: false, studentName });
-        showToast('✓ 할일 추가됨 (백그라운드 시트 반영 중)', 'info');
+        const newTodo = { id: `m_td_${Date.now()}`, title, dueDate, completed: false, studentName };
+        enqueueTodoMutation('upsert', newTodo);
+        if (S.cfg.todoCalAlarmAuto) {
+          enqueueCalendarAlarmForTodo(newTodo);
+        } else {
+          showToast('✓ 할일 추가됨 (백그라운드 시트 반영 중)', 'info');
+        }
       };
+      root.querySelectorAll('[data-td-alarm]').forEach((b) => {
+        b.onclick = () => {
+          const tid = b.dataset.tdAlarm;
+          const target = S.todos.find((t) => t.id === tid);
+          if (target) enqueueCalendarAlarmForTodo(target);
+        };
+      });
       root.querySelectorAll('[data-td-tog]').forEach((chk) => {
         chk.onchange = () => {
           const tid = chk.dataset.tdTog;
@@ -4443,6 +4681,36 @@
       if (pwaCardBtn) pwaCardBtn.onclick = triggerPwaInstall;
       const syOpenQr = root.querySelector('#sy-open-qr');
       if (syOpenQr) syOpenQr.onclick = () => openQrGeneratorModal();
+      const notifPermBtn = root.querySelector('#sy-notif-perm');
+      if (notifPermBtn) notifPermBtn.onclick = () => requestNativeNotificationPermission();
+      const notifTestBtn = root.querySelector('#sy-notif-test');
+      if (notifTestBtn) notifTestBtn.onclick = async () => {
+        if (getNotificationPermissionState() !== 'granted') {
+          const ok = await requestNativeNotificationPermission();
+          if (!ok) return;
+        }
+        await sendTodoNativeNotification({ isTest: true });
+      };
+      const notifSaveBtn = root.querySelector('#sy-notif-save');
+      if (notifSaveBtn) notifSaveBtn.onclick = async () => {
+        const wantEn = Boolean(root.querySelector('#sy-notif-en')?.checked);
+        const wantCalAuto = Boolean(root.querySelector('#sy-notif-cal-auto')?.checked);
+        const t1 = String(root.querySelector('#sy-notif-t1')?.value || '08:30').trim();
+        const t2 = String(root.querySelector('#sy-notif-t2')?.value || '').trim();
+        const scope = root.querySelector('#sy-notif-scope')?.value === 'due_today' ? 'due_today' : 'all';
+        if (wantEn && getNotificationPermissionState() !== 'granted') {
+          await requestNativeNotificationPermission();
+        }
+        S.cfg.todoNotifEnabled = wantEn;
+        S.cfg.todoCalAlarmAuto = wantCalAuto;
+        S.cfg.todoNotifTime = t1 || '08:30';
+        S.cfg.todoNotifTime2 = t2;
+        S.cfg.todoNotifScope = scope;
+        S.cfg.lastNotifSlotKey = '';
+        saveCfg(S.cfg);
+        showToast('할일 휴대폰 알림 설정을 저장했습니다.', 'success');
+        render();
+      };
       const copyOri = root.querySelector('#sy-copy-origin');
       if (copyOri) copyOri.onclick = async () => {
         try { await navigator.clipboard.writeText(window.location.origin); showToast('원본 주소를 복사했습니다.', 'success'); }
@@ -5065,6 +5333,7 @@
         render();
       }
     }
+    checkScheduledTodoNotifications();
   }, 30000);
 
   // Hardware Back Button: Close Modal -> Previous Tab -> Double-Back to Exit
@@ -5128,10 +5397,16 @@
     lastMobileAutoPullAt = Date.now();
     if (getTotalPendingCount() > 0) flushAllPendingQueues({ interactive: false });
     else syncAllFromGoogle(true, false);
+    checkScheduledTodoNotifications();
   });
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data?.type === 'OPEN_TAB' && ev.data.tab) {
+        navigateTab(ev.data.tab);
+      }
     });
   }
 
@@ -5154,8 +5429,11 @@
         }
       } catch {}
     }
+    const urlTab = qp.get('tab');
     if (!S.cfg.clientId || !S.cfg.sheetId) {
       S.activeTab = 'sync';
+    } else if (urlTab && ['home', 'attendance', 'todos', 'counseling', 'schedule', 'sync'].includes(urlTab)) {
+      S.activeTab = urlTab;
     } else {
       S.activeTab = 'home';
     }
@@ -5173,6 +5451,7 @@
         await flushAllPendingQueues({ interactive: false });
       }
       await syncAllFromGoogle(true, false);
+      checkScheduledTodoNotifications();
     }
   }
   bootstrap();
